@@ -35,6 +35,10 @@ import {
   fetchAllObjectRecords, createObjectRecord, fetchAssociations, linkIfPossible, findRecordByName,
   propertyContactsFor, fetchContactName, fetchContactPayout,
 } from "./ghl.js";
+import { adminAuthorized } from "./provision.js";
+
+const json = (data, status = 200) =>
+  new Response(JSON.stringify(data), { status, headers: { "Content-Type": "application/json" } });
 
 const toMinor = n => Math.round(Number(n) * 100);
 const round2 = n => Math.round(n * 100) / 100;
@@ -298,7 +302,15 @@ export async function writeAndSyncRows(env, tenant, snapshot, rows) {
 
   const ghl = await syncRowsToGHL(env, tenant, snapshot, rows, now);
 
-  return { ok: d1.ok, d1, ghl };
+  // ok requires BOTH halves (changed 2026-12-01, Yari: "make the ghl object
+  // write the record, not a copy"). It was `ok: d1.ok`, which is precisely what
+  // made the GHL objects optional -- a failed sync could not make the write
+  // not-ok, so nothing downstream had any way to know the record was short.
+  //
+  // This does NOT roll anything back. A completed settlement stays completed;
+  // the guest paid and that is not conditional on our bookkeeping. What changes
+  // is that a half-written record now reports itself as one.
+  return { ok: d1.ok && ghl.ok, d1, ghl };
 }
 
 // Writes the same rows into the tenant's own GHL account: one Transaction
@@ -312,6 +324,11 @@ async function syncRowsToGHL(env, tenant, snapshot, rows, now) {
     const locationId = snapshot.locationId;
 
     let transactionId = snapshot.ghl?.transactionId || null;
+    // True when we arrived with a Transaction already in hand -- i.e. a sync
+    // has run before and this one is a retry. It is the only case where
+    // Payment rows may already exist, and so the only case worth paying a full
+    // Payments read to check.
+    const reusedTransaction = Boolean(transactionId);
     let associations = null;
     // Resolved in both branches below: the Payment rows at the end of this
     // function need it whether or not the Transaction was created here.
@@ -393,6 +410,23 @@ async function syncRowsToGHL(env, tenant, snapshot, rows, now) {
       });
       transactionId = transaction.id;
 
+      // Persisted HERE, not at the end of a successful sync.
+      //
+      // It used to be written onto the snapshot only by settle(), and only when
+      // the whole sync had succeeded. So a sync that created the Transaction and
+      // then died -- GHL rate-limited, PIT expired, network gone -- left a real
+      // Transaction in the account that nothing on our side knew about. The
+      // retry had no id to reuse, created a SECOND Transaction, and the booking
+      // ended up with two.
+      //
+      // Writing it the moment it exists is what makes the retry below safe, and
+      // it is the difference between GHL being the record and GHL being a copy:
+      // a copy may be half-written and forgotten, a record may not.
+      snapshot.ghl = { ...(snapshot.ghl || {}), transactionId };
+      if (env?.BOOKINGS) {
+        await env.BOOKINGS.put(snapshot.bookingId, JSON.stringify(snapshot)).catch(() => {});
+      }
+
       // Every link is now CHECKED, and a refused one is reported.
       //
       // All four of these threw their return value away, so a link that did
@@ -460,10 +494,42 @@ async function syncRowsToGHL(env, tenant, snapshot, rows, now) {
       if (property) ownerContactId = propertyContactsFor(property, associations).ownerContactId;
     }
 
+    // What is already written, so a retry adds nothing twice.
+    //
+    // Only fetched when a Transaction already existed when we arrived, i.e.
+    // this is a retry. A first sync has nothing to dedupe against, and paying
+    // for a full Payments read on every settlement would be a cost with no
+    // purpose.
+    //
+    // NOT records/search. That index runs 4-8s behind a confirmed write
+    // (reference_ghl_object_search_index_lag), so a retry moments after a
+    // partial failure would search, find nothing, and duplicate every row --
+    // the exact bug this is here to prevent. fetchAllObjectRecords reads the
+    // records themselves.
+    const existingPayments = new Map();
+    if (reusedTransaction) {
+      for (const rec of await fetchAllObjectRecords(pit, locationId, "custom_objects.payments")) {
+        const ref = rec?.properties?.payment_reference;
+        if (ref && !existingPayments.has(ref)) existingPayments.set(ref, rec.id);
+      }
+    }
+
     const paymentIds = [];
     for (const r of rows) {
+      // payment_reference has always been a natural key -- bookingId + entry
+      // type, unique by construction. Nothing ever checked it before creating.
+      const reference = `${snapshot.bookingId}-${r.entry_type}`;
+      const already = existingPayments.get(reference);
+      if (already) {
+        // Already in the account. Keep its id so the caller still gets the full
+        // set, and move on. Statements SUM these rows: a second copy is not a
+        // tidy-up problem, it is twice the money.
+        paymentIds.push(already);
+        continue;
+      }
+
       const payment = await createObjectRecord(pit, locationId, "custom_objects.payments", {
-        payment_reference: `${snapshot.bookingId}-${r.entry_type}`,
+        payment_reference: reference,
         payment_type: r.entry_type,
         recipient: r.recipient,
         recipient_name: nameFor(r, snapshot) || "",
@@ -514,4 +580,122 @@ async function syncRowsToGHL(env, tenant, snapshot, rows, now) {
   } catch (err) {
     return { ok: false, reason: "ghl_sync_failed", error: err.message };
   }
+}
+
+
+// ---------------------------------------------------------------- resync ----
+//
+// One place that decides what a sync outcome means, used by settle() and by the
+// resync route below. Two copies of this WILL drift, and a drift here is a
+// booking whose records say one thing and whose statement says another.
+//
+// Returns true when the GHL half is now good.
+export function recordGhlSync(snapshot, ledger, now) {
+  if (!ledger.ghl.ok) {
+    // RECORDED, not merely logged. Until 2026-12-01 a failed sync left nothing
+    // behind but a console.error: the booking looked settled, the D1 rows
+    // existed, and the GHL objects -- which are what the owner statement reads
+    // -- were simply short, with nothing anywhere saying so. Unqueryable, so
+    // nobody could find it; untracked, so nobody could fix it. Defensible while
+    // GHL was a copy; not now that it is the record.
+    snapshot.ghlSync = {
+      ok: false,
+      reason: ledger.ghl.reason ?? "unknown",
+      error: ledger.ghl.error ?? null,
+      at: now,
+      attempts: (snapshot.ghlSync?.attempts ?? 0) + 1,
+    };
+    return false;
+  }
+
+  snapshot.ghl = {
+    transactionId: ledger.ghl.transactionId,
+    paymentIds: ledger.ghl.paymentIds,
+    // Records the Transaction could not be joined to. A Transaction has no
+    // property name of its own, so an unlinked one reads as a booking with a
+    // blank property and nothing else to go on. Kept only when non-empty.
+    ...(ledger.ghl.unlinked?.length ? { unlinked: ledger.ghl.unlinked } : {}),
+  };
+  // `attempts` survives a success. A booking that needed three goes still says
+  // so afterwards -- a sync that only works sometimes is worth seeing, and a
+  // clean success erasing its own history hides exactly that.
+  snapshot.ghlSync = {
+    ok: true,
+    at: now,
+    ...(snapshot.ghlSync?.attempts ? { attempts: snapshot.ghlSync.attempts + 1 } : {}),
+  };
+  return true;
+}
+
+/**
+ * POST /admin/resync-ghl  { bookingId }   header: X-Admin-Secret
+ *
+ * Finishes a GHL write that did not complete. Without this, a recorded failure
+ * was visible and still unfixable: the retry only happened if some later ledger
+ * event happened to touch the same booking, which for a settled, uneventful
+ * booking is never.
+ *
+ * Safe to call repeatedly, and that is the whole point -- it is only safe
+ * because of the three things added alongside it on 2026-12-01: Payments are
+ * deduped by payment_reference, the Transaction id is persisted the moment it
+ * exists, and the D1 insert was already `INSERT OR IGNORE` against a unique
+ * index. Calling this before those landed would have doubled the money rows.
+ */
+export async function handleResyncGhl(request, env) {
+  let body;
+  try { body = await request.json(); } catch { return json({ error: "Expected JSON body" }, 400); }
+
+  const bookingId = String(body.bookingId ?? "").trim();
+  if (!bookingId || bookingId.includes("{{")) return json({ error: "bookingId is required" }, 400);
+
+  const snapshot = await env.BOOKINGS.get(bookingId, { type: "json" });
+  if (!snapshot) return json({ error: `Unknown bookingId: ${bookingId}` }, 404);
+
+  const tenant = await env.TENANTS.get(snapshot.locationId, { type: "json" });
+  if (!tenant) return json({ error: `Unknown locationId: ${snapshot.locationId}` }, 404);
+
+  // Checked after the tenant loads so a per-tenant adminSecret works here as it
+  // does everywhere else -- global-only would lock out every account that has
+  // one of its own.
+  if (!(await adminAuthorized(request, env, tenant))) return json({ error: "Unauthorized" }, 401);
+
+  // Nothing to finish. Reported rather than treated as an error: asking to
+  // resync a booking that was never settled is a reasonable thing to do and a
+  // 200 saying why is more use than a 4xx.
+  if (!snapshot.settled) return json({ ok: true, skipped: "not_settled", bookingId }, 200);
+  if (!snapshot.captures) return json({ ok: true, skipped: "no_captures_on_snapshot", bookingId }, 200);
+  if (snapshot.ghlSync?.ok) {
+    return json({ ok: true, skipped: "already_synced", bookingId, ghlSync: snapshot.ghlSync }, 200);
+  }
+
+  const now = new Date().toISOString();
+  const before = snapshot.ghlSync ?? null;
+
+  let ledger;
+  try {
+    ledger = await writeLedgerEntries(env, tenant, snapshot, snapshot.captures);
+  } catch (err) {
+    console.error(`Resync threw for ${bookingId}:`, err.message);
+    snapshot.ghlSync = {
+      ok: false, reason: "resync_threw", error: err.message, at: now,
+      attempts: (snapshot.ghlSync?.attempts ?? 0) + 1,
+    };
+    await env.BOOKINGS.put(bookingId, JSON.stringify(snapshot));
+    return json({ ok: false, bookingId, ghlSync: snapshot.ghlSync }, 502);
+  }
+
+  const ok = recordGhlSync(snapshot, ledger, now);
+  await env.BOOKINGS.put(bookingId, JSON.stringify(snapshot));
+
+  return json({
+    ok,
+    bookingId,
+    was: before,
+    ghlSync: snapshot.ghlSync,
+    // The D1 half is reported too. It is idempotent, so a resync re-runs it
+    // harmlessly -- but if it is ALSO failing, that is a different problem and
+    // the caller should not have to infer it from a GHL-shaped answer.
+    d1: { ok: ledger.d1.ok, ...(ledger.d1.ok ? {} : { reason: ledger.d1.reason }) },
+    ...(snapshot.ghl?.unlinked?.length ? { unlinked: snapshot.ghl.unlinked } : {}),
+  }, ok ? 200 : 502);
 }

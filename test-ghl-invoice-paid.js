@@ -23,6 +23,7 @@ const snapshot = () => ({
 });
 
 let invoiceStatus = "paid";
+let failObjectWrites = false;   // test 8: break ONLY the ledger's GHL object writes
 let notifyCalls = 0;
 let invoiceGets = 0;
 const revenueRows = [];
@@ -41,7 +42,8 @@ global.fetch = async (url, opts = {}) => {
   if (u.includes("/invoices/other?")) return res({ _id: "other", invoiceNumber: "000004", status: "paid" });
   if (u.includes("/payments/transactions?")) return res({ data: [{ _id: "ghl-tx-1", entityId: INV, status: "succeeded", amount: 212 }] });
   if (u.includes("/objects/custom_objects.payments/records") && opts.method === "POST") { revenueRows.push(JSON.parse(opts.body)); return res({ record: { id: "rev" + revenueRows.length } }); }
-  // Ledger's GHL object writes: accept anything.
+  // Ledger's GHL object writes: accept anything, unless test 8 is breaking them.
+  if (failObjectWrites && u.includes("/objects/") && opts.method === "POST") return res({ message: "GHL is down" }, 500);
   return res({ records: [], record: { id: "rec1" }, associations: [], id: "rec1" });
 };
 global.Response = class { constructor(b, i = {}) { this.body = b; this.status = i.status || 200; this.headers = i.headers; } async json() { return JSON.parse(this.body); } };
@@ -143,5 +145,29 @@ console.log("6b) Paid after cancellation -> recorded as owed, not settled, guest
 store.delete(BOOKING);
 assert.equal((await post({ ...base, invoiceId: INV })).status, 404);
 console.log("7) Booking not on record -> 404");
+
+// 8. a GHL sync that fails is RECORDED on the snapshot, not just logged
+// Added 2026-12-01 with "make the ghl object write the record, not a copy".
+// The settlement must still complete -- the guest paid, and that is not
+// conditional on our bookkeeping -- but the shortfall has to be findable.
+// Before this, a failed sync left nothing behind but a console.error, so the
+// owner statement was quietly short and nothing anywhere said why.
+failObjectWrites = true;
+await kv.put(BOOKING, JSON.stringify(snapshot()));
+const unsynced = await post({ ...base, invoiceId: INV });
+assert.equal(unsynced.status, 200, "the settlement still completes");
+assert.equal(unsynced.body.settled, true, "and the booking IS settled -- never rolled back");
+assert.equal(unsynced.body.ghlOk, false, "but the GHL half is reported as failed");
+assert.equal(unsynced.body.ghlSync?.reason, "ghl_sync_failed",
+  "and the response carries the REASON, so the workflow saved response explains itself");
+
+const unsyncedSnap = JSON.parse(store.get(BOOKING));
+assert.equal(unsyncedSnap.settled, true);
+assert.equal(unsyncedSnap.ghlSync.ok, false, "the failure is durable on the snapshot, not only in a log line");
+assert.equal(unsyncedSnap.ghlSync.reason, "ghl_sync_failed");
+assert.equal(unsyncedSnap.ghlSync.attempts, 1, "and counts attempts, so a repeatedly failing booking is visible");
+assert.ok(unsyncedSnap.ghlSync.at, "with a timestamp");
+failObjectWrites = false;
+console.log("8) A failed GHL sync is recorded on the snapshot with reason and attempts, and never rolls back the settlement");
 
 console.log("\nPASS — /ghl-invoice-paid settles GHL-paid booking invoices once, from GHL's own status.");

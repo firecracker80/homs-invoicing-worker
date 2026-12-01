@@ -14,6 +14,7 @@ const CLAIM_STALE_MS = 2 * 60 * 1000;
 import { handleOwnerStatement, handleManagerStatement, handleManagerPL, handleReconcile } from "./reports.js";
 import { handleProvisionTenant } from "./provision.js";
 import { handleSeedWebhooks } from "./webhook-seed.js";
+import { handleResyncGhl } from "./ledger.js";
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -456,6 +457,11 @@ export default {
         return handleProvisionTenant(request, env);
       if (url.pathname === "/admin/seed-webhooks" && (request.method === "GET" || request.method === "POST"))
         return handleSeedWebhooks(request, env);
+      // Finishes a GHL object write that did not complete. POST only: it
+      // writes, and a GET that writes is the kind of thing a link preview or a
+      // retry-on-timeout fires by accident.
+      if (url.pathname === "/admin/resync-ghl" && request.method === "POST")
+        return handleResyncGhl(request, env);
       return json({ error: "Not found" }, 404);
     } catch (err) {
       console.error(err);

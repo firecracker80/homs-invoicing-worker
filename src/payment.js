@@ -6,7 +6,7 @@
 // no matter how many of these fire or in what order.
 
 import { settleRescheduleAdjustment } from "./reschedule.js";
-import { writeLedgerEntries } from "./ledger.js";
+import { writeLedgerEntries, recordGhlSync } from "./ledger.js";
 import { isMultiListingParent } from "./multi-listing.js";
 import { notifyAndRecord } from "./cancellation.js";
 import { fetchInvoice, listContactInvoices, bookingIdOf, normStatus, findInvoiceTransactionId } from "./ghl-invoice.js";
@@ -134,18 +134,13 @@ async function settle(env, tenant, snapshot, captures, { notify = true } = {}) {
     }
     if (!ledger.ghl.ok) {
       console.error(`GHL ledger sync failed for ${snapshot.bookingId}: ${ledger.ghl.reason} ${ledger.ghl.error || ""}`);
-      ghlOk = false;
-    } else {
-      snapshot.ghl = {
-        transactionId: ledger.ghl.transactionId,
-        paymentIds: ledger.ghl.paymentIds,
-        // Records the Transaction could not be joined to. A Transaction has no
-        // property name of its own, so an unlinked one reads as a booking with
-        // a blank property and nothing else to go on. Kept only when non-empty.
-        ...(ledger.ghl.unlinked?.length ? { unlinked: ledger.ghl.unlinked } : {}),
-      };
-      await env.BOOKINGS.put(snapshot.bookingId, JSON.stringify(snapshot));
     }
+    // What a sync outcome MEANS lives in one place -- recordGhlSync in
+    // ledger.js -- because settle() and the resync route both have to agree.
+    // Two copies would drift, and a drift here is a booking whose records say
+    // one thing and whose statement says another.
+    ghlOk = recordGhlSync(snapshot, ledger, now);
+    await env.BOOKINGS.put(snapshot.bookingId, JSON.stringify(snapshot));
   } catch (err) {
     console.error(`Ledger write threw for ${snapshot.bookingId}:`, err.message);
     ledgerOk = false;
@@ -168,7 +163,10 @@ async function settle(env, tenant, snapshot, captures, { notify = true } = {}) {
     }));
   }
 
-  return { settled: true, totalPaid, ledgerOk, ghlOk };
+  // ghlSync rides along on a failure so the calling GHL workflow's saved
+  // response carries the REASON, not just a false. "It did not sync" sends
+  // someone to the logs; "no_ghl_pit_configured" is already the answer.
+  return { settled: true, totalPaid, ledgerOk, ghlOk, ...(ghlOk ? {} : { ghlSync: snapshot.ghlSync }) };
 }
 
 // A bundled reservation settles as its listings, not as itself.
