@@ -39,12 +39,21 @@ const ASSOCIATIONS = [
   { id: "a-cleaner", key: "assigned_cleaner", firstObjectKey: "contact", secondObjectKey: "custom_objects.transactions" },
   { id: "a-guest", key: "transaction_guest", firstObjectKey: "contact", secondObjectKey: "custom_objects.transactions" },
   { id: "a-payment", key: "payment_transaction", firstObjectKey: "custom_objects.payments", secondObjectKey: "custom_objects.transactions" },
+  // Added 2026-11-30 with the client-portal owner statement. property_owner is
+  // how the owner is found; the other two are the links that let the portal
+  // show the booking and its ledger rows to that owner at all.
+  { id: "a-prop-owner", key: "property_owner", firstObjectKey: "contact", secondObjectKey: "custom_objects.properties" },
+  { id: "a-txn-owner", key: "transaction_owner", firstObjectKey: "contact", secondObjectKey: "custom_objects.transactions" },
+  { id: "a-pay-owner", key: "payment_owner", firstObjectKey: "contact", secondObjectKey: "custom_objects.payments" },
 ];
 
 // GHL with one property record, named exactly as the workbook names it.
 // `relations` collects what actually got linked -- the whole bug was that
 // nothing looked.
-function mockGhl(calls, { properties = ["Test Villa 2"], associations = ASSOCIATIONS, relations = [] } = {}) {
+// ownerContactId: the contact the property is owned by. Defaults to a real one
+// because a property with no owner is the exception, not the norm -- and since
+// 2026-11-30 an ownerless property is itself reported.
+function mockGhl(calls, { properties = ["Test Villa 2"], associations = ASSOCIATIONS, relations = [], ownerContactId = "owner-1" } = {}) {
   return async (url, init = {}) => {
     const u = String(url);
     calls.push(u);
@@ -54,7 +63,13 @@ function mockGhl(calls, { properties = ["Test Villa 2"], associations = ASSOCIAT
       return body({ id: "rel-" + relations.length });
     }
     if (u.includes("custom_objects.properties/records/search")) {
-      return body({ records: properties.map((name, i) => ({ id: "prop-" + i, properties: { property_name: name } })) });
+      return body({ records: properties.map((name, i) => ({
+        id: "prop-" + i,
+        properties: { property_name: name },
+        relations: ownerContactId
+          ? [{ associationId: "a-prop-owner", objectKey: "contact", recordId: ownerContactId }]
+          : [],
+      })) });
     }
     if (u.includes("custom_objects.ota_channels/records/search")) return body({ records: [] });
     if (u.includes("/associations")) return body({ associations });
@@ -246,6 +261,65 @@ const snapshotFor = (propertyCode) => ({
   assert.ok(misses.some((m) => /rent_split_owner/.test(m.consequence)),
     "and saying WHICH row is orphaned, which is the part worth reading");
   console.log("8) Each Payment row that cannot reach its booking is reported, by entry type");
+}
+
+// ---- 9. the owner is linked to the booking, not just the property -------
+// Added 2026-11-30 with the client-portal owner statement.
+//
+// booked_at already joined the booking to its property, and for the dashboard
+// that was enough -- staff see everything. The client portal does not work that
+// way: it decides what a signed-in member may see from that record's OWN link
+// to them, and it will not walk booking -> property -> owner. Without this
+// relation an owner's statement shows no bookings. Not an error. Empty.
+{
+  const relations = [];
+  globalThis.fetch = mockGhl([], { relations });
+  const res = await writeLedgerEntries({ LEDGER_DB: makeD1() }, tenant, snapshotFor("Test Villa 2"), captures);
+
+  const ownerLink = relations.find((r) => r.associationId === "a-txn-owner");
+  assert.ok(ownerLink, "the booking carries a transaction_owner relation");
+  assert.strictEqual(ownerLink.firstRecordId, "owner-1", "pointing at the property's owner contact");
+  assert.strictEqual(ownerLink.secondRecordId, res.ghl.transactionId, "and at this booking");
+  console.log("9) The booking is linked to its owner, so the client portal can show it to them");
+}
+
+// ---- 10. and so is every ledger row -------------------------------------
+// Same reason, once per Payment. A statement missing one row is wrong by that
+// row's amount and says nothing about it, which is worse than failing.
+{
+  const relations = [];
+  globalThis.fetch = mockGhl([], { relations });
+  const res = await writeLedgerEntries({ LEDGER_DB: makeD1() }, tenant, snapshotFor("Test Villa 2"), captures);
+
+  const payOwner = relations.filter((r) => r.associationId === "a-pay-owner");
+  assert.strictEqual(payOwner.length, res.ghl.paymentIds.length,
+    "every Payment row carries a payment_owner relation, got " + payOwner.length
+      + " for " + res.ghl.paymentIds.length + " payments");
+  assert.ok(payOwner.every((r) => r.firstRecordId === "owner-1"), "all pointing at the owner");
+  assert.deepStrictEqual(
+    payOwner.map((r) => r.secondRecordId).sort(),
+    [...res.ghl.paymentIds].sort(),
+    "one per payment, and the same payments",
+  );
+  console.log("10) Every ledger row is linked to the owner, so no row is silently missing from the statement");
+}
+
+// ---- 11. a property with no owner is REPORTED, not skipped quietly ------
+// The control for 9 and 10: if this passed silently, those two would pass on an
+// account where nothing is linked and the statement is empty for everyone.
+{
+  const relations = [];
+  globalThis.fetch = mockGhl([], { relations, ownerContactId: null });
+  const res = await writeLedgerEntries({ LEDGER_DB: makeD1() }, tenant, snapshotFor("Test Villa 2"), captures);
+
+  assert.strictEqual(res.ghl.ok, true, "still never fails the settlement");
+  const miss = (res.ghl.unlinked || []).find((u) => u.association === "transaction_owner");
+  assert.ok(miss, "an ownerless property is reported");
+  assert.strictEqual(miss.reason, "property_has_no_property_owner_relation");
+  assert.match(miss.consequence, /silently empty/i, "and names the failure mode, which is silence");
+  assert.ok(!relations.some((r) => r.associationId === "a-txn-owner" || r.associationId === "a-pay-owner"),
+    "and no owner link is invented for a property that has no owner");
+  console.log("11) A property with no owner is reported instead of producing a silently empty statement");
 }
 
 console.log("\nPASS — a Transaction that could not find its Property says so, instead of showing a blank name.");

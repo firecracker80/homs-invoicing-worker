@@ -313,6 +313,9 @@ async function syncRowsToGHL(env, tenant, snapshot, rows, now) {
 
     let transactionId = snapshot.ghl?.transactionId || null;
     let associations = null;
+    // Resolved in both branches below: the Payment rows at the end of this
+    // function need it whether or not the Transaction was created here.
+    let ownerContactId = null;
     const unlinked = [];
 
     if (!transactionId) {
@@ -426,8 +429,35 @@ async function syncRowsToGHL(env, tenant, snapshot, rows, now) {
         "booking is not attributed to a channel");
       if (snapshot.ghlContactId) await link("contact", snapshot.ghlContactId, "transaction_guest",
         "the booking cannot be reached from the guest, which is the only way an assistant can find it");
+
+      // The owner's OWN link to the booking, added 2026-11-30.
+      //
+      // booked_at is enough for the dashboard, which reads as staff. It is not
+      // enough for the owner: the client portal decides what a signed-in member
+      // may see from that record's own link to them, and it will NOT walk
+      // booking -> property -> owner. Without this relation an owner's statement
+      // shows no bookings at all -- not an error, just silently empty.
+      // Only reported when the property WAS found. If it was not, the missing
+      // property is already reported above and a second line about its owner is
+      // noise on a report that has to stay worth reading.
+      if (property) {
+        ownerContactId = propertyContactsFor(property, associations).ownerContactId;
+        if (!ownerContactId) unlinked.push({
+          object: "contact",
+          association: "transaction_owner",
+          reason: "property_has_no_property_owner_relation",
+          consequence: "the owner's client-portal statement will be silently empty for this booking",
+        });
+      }
+      if (ownerContactId) await link("contact", ownerContactId, "transaction_owner",
+        "the booking will not appear on the owner's client-portal statement");
     } else {
       associations = await fetchAssociations(pit, locationId);
+      // A later call adds Payment rows to a Transaction created earlier, and
+      // those rows need the owner link just as much as the first batch did.
+      const properties = await fetchAllObjectRecords(pit, locationId, "custom_objects.properties");
+      const property = findRecordByName(properties, "property_name", snapshot.propertyCode);
+      if (property) ownerContactId = propertyContactsFor(property, associations).ownerContactId;
     }
 
     const paymentIds = [];
@@ -461,6 +491,21 @@ async function syncRowsToGHL(env, tenant, snapshot, rows, now) {
         object: "custom_objects.payments", association: "payment_transaction", reason: paymentLink.reason,
         consequence: `the ${r.entry_type} row is not joined to the booking it belongs to`,
       });
+
+      // Same reason as the Transaction's owner link: the portal will not walk
+      // payment -> booking -> owner, so every row the statement needs must
+      // carry its own link to the owner.
+      if (ownerContactId) {
+        const ownerPaymentLink = await linkIfPossible(
+          pit, locationId, associations,
+          "custom_objects.payments", payment.id, "contact", ownerContactId,
+          "payment_owner",
+        );
+        if (!ownerPaymentLink.linked) unlinked.push({
+          object: "custom_objects.payments", association: "payment_owner", reason: ownerPaymentLink.reason,
+          consequence: `the ${r.entry_type} row will not appear on the owner's client-portal statement`,
+        });
+      }
     }
 
     // Reported alongside a successful sync, not instead of one: the rows were
