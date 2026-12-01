@@ -590,7 +590,7 @@ async function syncRowsToGHL(env, tenant, snapshot, rows, now) {
 // booking whose records say one thing and whose statement says another.
 //
 // Returns true when the GHL half is now good.
-export function recordGhlSync(snapshot, ledger, now) {
+export function recordGhlSync(snapshot, ledger, now, rows = null) {
   if (!ledger.ghl.ok) {
     // RECORDED, not merely logged. Until 2026-12-01 a failed sync left nothing
     // behind but a console.error: the booking looked settled, the D1 rows
@@ -604,6 +604,16 @@ export function recordGhlSync(snapshot, ledger, now) {
       error: ledger.ghl.error ?? null,
       at: now,
       attempts: (snapshot.ghlSync?.attempts ?? 0) + 1,
+      // The rows that did NOT make it, kept so the resync can replay exactly
+      // what failed.
+      //
+      // A settlement's rows can be rebuilt from snapshot.captures, but a
+      // cancellation's and a deposit refund's cannot -- they are computed from
+      // the policy, the tier and the claim at the moment it happened, and
+      // nothing stores them. Without this, a failed refund sync would be
+      // recorded and still unfixable, which is the exact half-a-feature this
+      // work exists to remove.
+      ...(rows ? { pendingRows: rows } : {}),
     };
     return false;
   }
@@ -624,6 +634,8 @@ export function recordGhlSync(snapshot, ledger, now) {
     at: now,
     ...(snapshot.ghlSync?.attempts ? { attempts: snapshot.ghlSync.attempts + 1 } : {}),
   };
+  // pendingRows is deliberately NOT carried over: they are written now, and a
+  // stale copy would be replayed by the next resync.
   return true;
 }
 
@@ -676,8 +688,15 @@ export async function handleResyncGhl(request, env) {
   // Nothing to finish. Reported rather than treated as an error: asking to
   // resync a booking that was never settled is a reasonable thing to do and a
   // 200 saying why is more use than a 4xx.
-  if (!snapshot.settled) return json({ ok: true, skipped: "not_settled", bookingId }, 200);
-  if (!snapshot.captures) return json({ ok: true, skipped: "no_captures_on_snapshot", bookingId }, 200);
+  // Rows kept from a failed write are reason enough on their own. Checked
+  // BEFORE `settled`, because a cancellation or a deposit refund can leave rows
+  // pending on a booking that never settled -- and refusing those would mean
+  // the refund paths could record a failure and never fix it.
+  const pendingRows = snapshot.ghlSync?.pendingRows ?? null;
+  if (!pendingRows?.length) {
+    if (!snapshot.settled) return json({ ok: true, skipped: "not_settled", bookingId }, 200);
+    if (!snapshot.captures) return json({ ok: true, skipped: "nothing_to_resync", bookingId }, 200);
+  }
   if (snapshot.ghlSync?.ok) {
     return json({ ok: true, skipped: "already_synced", bookingId, ghlSync: snapshot.ghlSync }, 200);
   }
@@ -687,7 +706,12 @@ export async function handleResyncGhl(request, env) {
 
   let ledger;
   try {
-    ledger = await writeLedgerEntries(env, tenant, snapshot, snapshot.captures);
+    // Replay exactly what failed when we kept it. Falls back to rebuilding the
+    // settlement rows from captures, which is right for a booking whose
+    // settlement sync failed before pendingRows existed.
+    ledger = pendingRows?.length
+      ? await writeAndSyncRows(env, tenant, snapshot, pendingRows)
+      : await writeLedgerEntries(env, tenant, snapshot, snapshot.captures);
   } catch (err) {
     console.error(`Resync threw for ${bookingId}:`, err.message);
     snapshot.ghlSync = {

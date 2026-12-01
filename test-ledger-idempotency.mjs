@@ -279,4 +279,72 @@ const refs = (store) => store.payments.map((p) => p.properties.payment_reference
   }
 }
 
+// ---- 7. a refund sync that failed can be finished ------------------------
+// The cancellation and deposit-refund paths compute their rows from the tier,
+// the policy and the claim AT THE MOMENT it happens, and store them nowhere.
+// So a failed refund sync could be recorded and still never fixed: there were
+// no captures to rebuild from, and the rows were gone.
+//
+// This is the worse half of the problem settlement had. A settlement that does
+// not reach GHL understates income. A REFUND that does not reach GHL leaves
+// money the guest is owed, or a deposit the owner kept, missing from the
+// statement with no trace of why.
+{
+  const { recordGhlSync, writeAndSyncRows, handleResyncGhl } = await import("./src/ledger.js");
+
+  const BK = "BK-REFUND";
+  const kvMap = new Map();
+  const kv = {
+    async get(k, o) { const v = kvMap.get(k); return v == null ? null : (o?.type === "json" ? JSON.parse(v) : v); },
+    async put(k, v) { kvMap.set(k, v); },
+  };
+  // A CANCELLED booking: no captures anywhere on it, which is the whole point.
+  const snapshot = { ...snapshotFor(), bookingId: BK, settled: true, cancelled: true };
+  delete snapshot.captures;
+
+  const refundRows = [
+    { recipient: "owner", category: "income", entry_type: "cancellation_rent_refund_owner",
+      amount: -180, reference: "cancellation", source: "cancellation", description: "Rent refunded, owner share" },
+    { recipient: "owner", category: "income", entry_type: "deposit_claim_retained",
+      amount: 50, reference: "deposit_claim", source: "deposit_refund", description: "Damage claim retained" },
+  ];
+
+  // The sync fails.
+  const broken = mockGhl({ failOnPayments: true });
+  globalThis.fetch = broken.fetchImpl;
+  const env = { BOOKINGS: kv, TENANTS: kv, LEDGER_DB: makeD1() };
+  await kv.put("L1", JSON.stringify({ ...tenant, adminSecret: "admin-secret" }));
+
+  const failed = await writeAndSyncRows(env, tenant, snapshot, refundRows);
+  assert.strictEqual(failed.ghl.ok, false, "the refund sync failed");
+  recordGhlSync(snapshot, failed, new Date().toISOString(), refundRows);
+  await kv.put(BK, JSON.stringify(snapshot));
+
+  const stored = JSON.parse(kvMap.get(BK));
+  assert.strictEqual(stored.ghlSync.ok, false, "the failure is recorded");
+  assert.strictEqual(stored.ghlSync.pendingRows.length, 2,
+    "and the rows are KEPT -- nothing else in the system can rebuild them");
+  assert.ok(stored.ghlSync.pendingRows.some(r => r.entry_type === "deposit_claim_retained"),
+    "including the retained deposit, which is the row that reaches gross");
+
+  // The resync replays exactly those rows, on a booking with no captures.
+  const healthy = mockGhl();
+  globalThis.fetch = healthy.fetchImpl;
+  const res = await handleResyncGhl({
+    method: "POST", json: async () => ({ bookingId: BK }),
+    headers: { get: (k) => (k === "X-Admin-Secret" ? "admin-secret" : null) },
+  }, env);
+  const payload = await res.json();
+
+  assert.strictEqual(res.status, 200, "the resync succeeds with no captures to fall back on");
+  assert.strictEqual(payload.ok, true);
+  assert.strictEqual(healthy.store.payments.length, 2, "both refund rows reached GHL");
+  const written = healthy.store.payments.map(p => p.properties.payment_type);
+  assert.ok(written.includes("deposit_claim_retained"), "the retained deposit among them");
+  assert.strictEqual(JSON.parse(kvMap.get(BK)).ghlSync.pendingRows, undefined,
+    "and pendingRows is cleared, so the next resync does not replay them again");
+
+  console.log("7) A failed refund sync keeps its rows and can be finished later, with no captures to rebuild from");
+}
+
 console.log("\nPASS — the GHL objects are the record: a retry is safe, a half-write is a failure, and a failure can be finished.");

@@ -24,7 +24,7 @@
 import { isMultiListingParent } from "./multi-listing.js";
 import { voidInvoice } from "./ghl-invoice.js";
 import { earnedAddOns } from "./ledger.js";
-import { writeAndSyncRows } from "./ledger.js";
+import { writeAndSyncRows, recordGhlSync } from "./ledger.js";
 import { updateObjectRecord } from "./ghl.js";
 import { isLegacyPolicy, nativeCancellationPolicy } from "./policy.js";
 
@@ -724,11 +724,22 @@ export async function handleCancel(request, env, { notify = true, voidInvoice: s
       const result = await writeAndSyncRows(env, tenant, snapshot, rows);
       if (!result.d1.ok) console.error(`Cancellation D1 write failed for ${snapshot.bookingId}: ${result.d1.reason} ${result.d1.error || ""}`);
       if (!result.ghl.ok) console.error(`Cancellation GHL sync failed for ${snapshot.bookingId}: ${result.ghl.reason} ${result.ghl.error || ""}`);
+
+      // Structured sync state, same shape settle() records, and the rows are
+      // kept so /admin/resync-ghl can replay them. A cancellation's rows are
+      // computed from the tier and the policy at the moment it happened and
+      // are stored nowhere else -- without this the refund rows could fail and
+      // be unrecoverable, which is worse than a settlement failing, because the
+      // money is owed back to a guest.
+      recordGhlSync(snapshot, result, new Date().toISOString(), rows);
+
       if (!result.d1.ok || !result.ghl.ok) {
+        // Kept alongside ghlSync: the handler's response reads these two to
+        // report ledgerSync, and an external caller may be reading it too.
         snapshot.cancellationSyncFailed = true;
         snapshot.cancellationSyncError = [result.d1.error, result.ghl.error].filter(Boolean).join("; ");
-        await env.BOOKINGS.put(snapshot.bookingId, JSON.stringify(snapshot));
       }
+      await env.BOOKINGS.put(snapshot.bookingId, JSON.stringify(snapshot));
     }
 
     // Outside the rows check, which is where it used to be. Whether a
@@ -880,6 +891,14 @@ export async function handleDepositRefund(request, env) {
       const result = await writeAndSyncRows(env, tenant, snapshot, rows);
       if (!result.d1.ok) console.error(`Deposit refund D1 write failed for ${snapshot.bookingId}: ${result.d1.reason} ${result.d1.error || ""}`);
       if (!result.ghl.ok) console.error(`Deposit refund GHL sync failed for ${snapshot.bookingId}: ${result.ghl.reason} ${result.ghl.error || ""}`);
+
+      // This path had NOTHING but those two console.errors -- no flag, no
+      // record, nothing persisted at all. It is also the path that writes
+      // `deposit_claim_retained`, the entry type that puts a kept deposit into
+      // gross. A silent failure here is money the owner is owed that never
+      // reaches a statement, with no trace of why.
+      recordGhlSync(snapshot, result, new Date().toISOString(), rows);
+      await env.BOOKINGS.put(snapshot.bookingId, JSON.stringify(snapshot));
 
       // The Transaction record is deliberately NOT touched here.
       //
