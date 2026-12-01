@@ -202,6 +202,8 @@ const UI = {
     statementHeading: { owner: "Owner statement", manager: "Manager statement" },
     directOnly: "Direct bookings only. Reservations made through a booking platform are paid out by that platform and do not appear here.",
     totalEarned: "Total earned",
+    depositsHeld: "Guest deposits you are holding",
+    depositsHeldNote: "Money belonging to guests, not earnings. Shown for the whole history, not this period — a deposit taken in March is still held in December.",
     grossRent: "Gross rent",
     managementCommission: "Management commission",
     ownerCosts: "Costs charged to you",
@@ -278,6 +280,8 @@ const UI = {
     statementHeading: { owner: "Estado de cuenta del propietario", manager: "Estado de cuenta del administrador" },
     directOnly: "Solo reservas directas. Las reservas hechas a través de una plataforma las paga esa plataforma y no aparecen aquí.",
     totalEarned: "Total generado",
+    depositsHeld: "Depósitos de huéspedes que usted retiene",
+    depositsHeldNote: "Dinero de los huéspedes, no ingresos. Se muestra de todo el historial, no de este período — un depósito tomado en marzo sigue retenido en diciembre.",
     grossRent: "Alquiler bruto",
     managementCommission: "Comisión de administración",
     ownerCosts: "Gastos a su cargo",
@@ -555,7 +559,7 @@ async function queryStatement(env, locationId, recipient, from, to, recipientNam
   };
 }
 
-function statementHtml({ brandName, heading, recipientName, fromLabel, toLabel, allTime = false, stmt, locale = "en" }) {
+function statementHtml({ brandName, heading, recipientName, fromLabel, toLabel, allTime = false, stmt, locale = "en", deposits = null }) {
   const t = strings(locale);
   const rows = stmt.detail.map(d => `
     <tr>
@@ -609,6 +613,11 @@ function statementHtml({ brandName, heading, recipientName, fromLabel, toLabel, 
   .cat { font-size:.72rem; padding:2px 8px; border-radius:999px; display:inline-block; }
   .cat-income { background:#E6F6EF; color:var(--teal); }
   .cat-liability, .cat-pass_through { background:#F3F4F6; color:var(--muted); }
+  /* Deliberately not the earnings card's styling: held money is not earned
+     money, and the card should not look like it is. */
+  .total-card.deposits { background:#F9FAFB; border:1px solid #E5E7EB; }
+  .total-card.deposits .value { color:var(--muted); }
+  .total-card.deposits .muted { font-size:12px; margin-top:6px; }
   .cat-shadow { background:#FFF1EC; color:var(--coral); }
   .cat-refund { background:#FFF1EC; color:var(--coral); font-weight:600; }
   a { color:var(--coral); }
@@ -652,6 +661,22 @@ function statementHtml({ brandName, heading, recipientName, fromLabel, toLabel, 
     <div class="value">${stmt.currency} ${stmt.incomeTotal.toFixed(2)}</div>
   </div>
 
+  <!--
+    Guest deposits currently held. Managers only, and only when there is a
+    balance -- a zero reads as a reassurance nobody asked for.
+
+    Styled apart from the earnings card on purpose: this is NOT income. It is
+    other people's money that happens to be in the account, and a figure sitting
+    beside "total earned" in the same visual weight invites exactly the mistake
+    the note underneath is there to prevent.
+  -->
+  ${deposits && deposits.balance !== 0 ? `
+  <div class="total-card deposits">
+    <div class="label">${t.depositsHeld}</div>
+    <div class="value">${stmt.currency} ${deposits.balance.toFixed(2)}</div>
+    <div class="muted">${escapeHtml(t.depositsHeldNote)}</div>
+  </div>` : ""}
+
   <h2>${t.byType}</h2>
   <table><thead><tr><th>${t.thEntryType}</th><th>${t.thCategory}</th><th>${t.thTotal}</th><th>${t.thCount}</th></tr></thead>
   <tbody>${summaryRows || `<tr><td colspan="4" class="muted">${t.noEntries}</td></tr>`}</tbody></table>
@@ -664,6 +689,48 @@ function statementHtml({ brandName, heading, recipientName, fromLabel, toLabel, 
 
 function escapeHtml(s) {
   return String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+
+// What the client is holding of guests' money, right now.
+//
+// Added 2026-12-01. Nothing told a manager this. The three deposit entry types
+// appeared on NO statement -- deposit_held and deposit_refund_inspection are
+// recipient "guest", so a manager statement (which filters to recipient
+// "manager") never showed them, and the owner statement only ever sees the
+// retained slice. So a real liability -- other people's money sitting in the
+// client's account -- was invisible everywhere.
+//
+// NOT period-scoped, deliberately, and the label says so. A deposit taken in
+// March is still held in December; showing it only in March's statement would
+// report zero in every later period while the money is still there. A balance
+// is a point in time, not a window.
+//
+// All three types are stored POSITIVE (verified live 2026-12-01), so this
+// subtracts rather than sums. Summing them would report a deposit taken once
+// and returned as twice the money -- see the build brief's deposit section.
+// cancellation_deposit_refund counts as returned too: a deposit given back
+// during a cancellation has still left the account.
+async function queryDepositsHeld(env, locationId) {
+  const res = await env.LEDGER_DB.prepare(
+    `SELECT
+       COALESCE(SUM(CASE WHEN entry_type = 'deposit_held' THEN amount_minor ELSE 0 END), 0) AS held_minor,
+       COALESCE(SUM(CASE WHEN entry_type IN ('deposit_refund_inspection','cancellation_deposit_refund')
+                         THEN amount_minor ELSE 0 END), 0) AS returned_minor,
+       COALESCE(SUM(CASE WHEN entry_type = 'deposit_claim_retained' THEN amount_minor ELSE 0 END), 0) AS retained_minor
+     FROM ledger_entries
+     WHERE location_id = ?1`
+  ).bind(locationId).all();
+
+  const r = res.results?.[0] || {};
+  const held = fromMinor(r.held_minor ?? 0);
+  const returned = fromMinor(r.returned_minor ?? 0);
+  const retained = fromMinor(r.retained_minor ?? 0);
+  return {
+    held, returned, retained,
+    // The three parts are returned alongside the balance on purpose: a single
+    // number nobody can decompose is a number nobody can check.
+    balance: round2(held - returned - retained),
+  };
 }
 
 async function handleStatement(request, env, recipient, tokenField) {
@@ -685,6 +752,10 @@ async function handleStatement(request, env, recipient, tokenField) {
   const owners = recipient === "owner" && (url.searchParams.get("format") || "html") === "json"
     ? await queryOwnerNames(env, locationId, from, to)
     : null;
+  // Managers only: it is the manager who physically holds the money. An owner
+  // statement already shows the slice that became theirs (deposit_claim_retained)
+  // and the rest is the guest's, not theirs to see as a balance.
+  const deposits = recipient === "manager" ? await queryDepositsHeld(env, locationId) : null;
   const heading = strings(locale).statementHeading[recipient];
 
   // brandName can come from the URL (a GHL merge tag like
@@ -695,9 +766,10 @@ async function handleStatement(request, env, recipient, tokenField) {
 
   if ((url.searchParams.get("format") || "html") === "json") {
     return json({ locationId, recipient, recipientName, locale, from: fromLabel, to: toLabel, ...stmt,
+      ...(deposits ? { depositsHeld: deposits } : {}),
       ...(owners ? { availableOwners: owners } : {}) });
   }
-  return html(statementHtml({ brandName, heading, recipientName, fromLabel, toLabel, allTime, stmt, locale }));
+  return html(statementHtml({ brandName, heading, recipientName, fromLabel, toLabel, allTime, stmt, locale, deposits }));
 }
 
 export async function handleOwnerStatement(request, env) {
