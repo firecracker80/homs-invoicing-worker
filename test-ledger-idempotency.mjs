@@ -224,7 +224,19 @@ const refs = (store) => store.payments.map((p) => p.properties.payment_reference
     const env = await seed({ ghlSync: { ok: false, reason: "ghl_sync_failed", attempts: 1 } });
     const res = await handleResyncGhl(req(BK, "wrong"), env);
     assert.strictEqual(res.status, 401, "a wrong admin secret cannot resync anything");
-    console.log("4) The resync route refuses a wrong admin secret");
+
+    // No credential at all is refused BEFORE any lookup, so the route cannot be
+    // used to find out whether a booking id is real. Probing the live route on
+    // 2026-12-01 showed the difference: 400 for a missing id, 404 for an
+    // unknown one, 401 only once a real one was supplied -- which answers the
+    // question for free.
+    const anon = { method: "POST", json: async () => ({ bookingId: BK }), headers: { get: () => null } };
+    assert.strictEqual((await handleResyncGhl(anon, env)).status, 401,
+      "an anonymous caller is refused before anything is looked up");
+    const anonUnknown = { method: "POST", json: async () => ({ bookingId: "BK-NOPE" }), headers: { get: () => null } };
+    assert.strictEqual((await handleResyncGhl(anonUnknown, env)).status, 401,
+      "and gets the SAME answer for an id that does not exist -- no existence oracle");
+    console.log("4) The resync route refuses a wrong secret, and refuses anonymity before any lookup");
   }
 
   // 5. it finishes the write, and a second call adds nothing

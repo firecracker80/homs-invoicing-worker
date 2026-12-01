@@ -645,6 +645,20 @@ export async function handleResyncGhl(request, env) {
   let body;
   try { body = await request.json(); } catch { return json({ error: "Expected JSON body" }, 400); }
 
+  // No credential at all is refused BEFORE anything is looked up.
+  //
+  // Found by probing the live route on 2026-12-01: without this, an anonymous
+  // caller got 400 for a missing id, 404 for an id that does not exist and 401
+  // only once a real one was supplied -- which confirms whether a given booking
+  // id is real to someone holding no secret. Booking ids are random enough that
+  // enumeration is impractical, but confirming an id you already have should
+  // not be free.
+  //
+  // The per-tenant check still has to come after the tenant loads, because the
+  // tenant is reached through the snapshot. This closes the anonymous case,
+  // which is the one that costs nothing to try.
+  if (!request.headers?.get?.("X-Admin-Secret")) return json({ error: "Unauthorized" }, 401);
+
   const bookingId = String(body.bookingId ?? "").trim();
   if (!bookingId || bookingId.includes("{{")) return json({ error: "bookingId is required" }, 400);
 
