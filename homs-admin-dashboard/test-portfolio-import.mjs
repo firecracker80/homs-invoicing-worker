@@ -10,6 +10,7 @@ const { readWorkbook, rowsByHeader } = await import("./src/xlsx.js");
 const {
   mapPropertiesSheet, accountSettingsFrom, calendarChecklist,
   parsePortfolio, importProperties, CANCELLATION_PRESETS, LISTING_COLUMNS,
+  POLICY_NAME_ALIASES, ACCOUNT_COLUMNS,
 } = await import("./src/portfolio-import.js");
 
 import { book, EXAMPLE, sheetXml, zip, HEADERS } from "./test-workbook.mjs";
@@ -232,6 +233,60 @@ import { book, EXAMPLE, sheetXml, zip, HEADERS } from "./test-workbook.mjs";
     assert.ok(CANCELLATION_PRESETS[offered.toLowerCase()], offered + " is on the workbook dropdown but has no preset");
   }
   console.log("12) The five cancellation presets match the Worker's table and the workbook's dropdown");
+}
+
+// ---- 13. the alias map has not drifted from the Worker's either -------------
+// Same hazard as 12, one step earlier: this map decides which answers are
+// RECOGNISED. A name the Worker accepts and the dashboard does not sends a
+// correctly answered workbook to needs_review; the reverse provisions a policy
+// the Worker will later fail to parse.
+{
+  const { POLICY_ALIASES } = await import("../src/policy.js");
+  assert.deepEqual(POLICY_NAME_ALIASES, POLICY_ALIASES,
+    "the dashboard's alias map is a copy of the Worker's and must match it exactly");
+  console.log("13) The policy-name aliases match the Worker's, key for key");
+}
+
+// ---- 14. the names approved 2026-12-03 resolve, and so do the old ones -----
+// Both halves matter. The new names are what the dropdown will offer; the old
+// ones are in every workbook already filled in, and a client whose stored
+// answer stops resolving has their policy quietly moved to needs_review.
+{
+  // Through the real reader, exactly as the route does: one workbook per answer,
+  // because the answer is what is being tested and a hand-built row would prove
+  // the test's own fixture rather than the parser.
+  const settingsFor = async (answer) => {
+    const wb = await readWorkbook(book([{ A: "Casa Uno", O: 100, N: "USD", W: answer }]));
+    const sheet = wb.sheets[1];
+    return accountSettingsFrom(sheet, mapPropertiesSheet(sheet).rows);
+  };
+
+  const names = {
+    // approved 2026-12-03, Spanish then English
+    Abierta: "flexible", Open: "flexible",
+    Equilibrada: "moderate", Balanced: "moderate",
+    Compartida: "limited", Shared: "limited",
+    Protegida: "firm", Protected: "firm",
+    Fija: "strict", Fixed: "strict",
+    // what workbooks already say
+    Flexible: "flexible", Moderada: "moderate", Moderate: "moderate",
+    Limited: "limited", Firme: "firm", Estricta: "strict",
+  };
+  for (const [answer, key] of Object.entries(names)) {
+    const { settings, disagreements } = await settingsFor(answer);
+    assert.equal(settings.cancellationPolicy, CANCELLATION_PRESETS[key],
+      answer + " has to resolve to the " + key + " sentence");
+    assert.equal(settings.cancellationPolicyLabel, answer,
+      "and the reviewer still sees the word the client actually wrote");
+    assert.ok(!disagreements.some((d) => d.field === "cancellationPolicy"),
+      answer + " is a valid answer, not one for review");
+  }
+
+  // And the check still bites: a name nobody defined must NOT provision.
+  const { settings, disagreements } = await settingsFor("Whatever we agree");
+  assert.equal(settings.cancellationPolicy, "Whatever we agree", "left as written, never turned into a sentence");
+  assert.equal(disagreements.find((d) => d.field === "cancellationPolicy").kind, "needs_review");
+  console.log("14) Every approved name and every legacy name resolves; an unknown one still stops");
 }
 
 console.log("\nPASS — portfolio intake: read without dependencies, example row caught, account settings first-row-and-warn.");

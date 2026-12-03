@@ -70,6 +70,35 @@ export const CANCELLATION_PRESETS = {
 };
 
 const norm = (s) => String(s ?? "").trim().toLowerCase();
+
+// Mirrored from the Worker's src/policy.js, and pinned byte-for-byte against it
+// by test-portfolio-import.mjs. Duplicated rather than imported because this
+// file is bundled for a different runtime -- but a copy that can drift is worse
+// than no copy, so the test is what makes the duplication safe.
+//
+// The dropdown offers the names approved 2026-12-03; the old English and
+// Spanish ones stay because workbooks already filled in use them. Without this
+// map a client answering "Abierta" lands in needs_review with a policy they
+// chose correctly.
+export const POLICY_NAME_ALIASES = {
+  flexible: "flexible", flexibles: "flexible",
+  moderate: "moderate", moderada: "moderate", moderado: "moderate",
+  limited: "limited", limitada: "limited", limitado: "limited",
+  firm: "firm", firme: "firm",
+  strict: "strict", estricta: "strict", estricto: "strict",
+
+  abierta: "flexible", abierto: "flexible", open: "flexible",
+  equilibrada: "moderate", equilibrado: "moderate", balanced: "moderate",
+  compartida: "limited", compartido: "limited", shared: "limited",
+  protegida: "firm", protegido: "firm", protected: "firm",
+  fija: "strict", fijo: "strict", fixed: "strict",
+};
+
+// Accents stripped and anything the client wrote in brackets dropped, the same
+// way the Worker reads the answer -- "Equilibrada (5 dias)" is still an answer.
+const normPolicyName = (s) => String(s ?? "").split("(")[0]
+  .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+  .toLowerCase().replace(/\s+/g, " ").trim();
 // Two listings are the same listing if their names match once case and padding
 // are ignored. Exported so the configuration agent dedupes against the target
 // account exactly the way the parser dedupes within a file.
@@ -206,7 +235,8 @@ export function accountSettingsFrom(sheet, rows) {
 
   if (settings.currency) settings.currency = settings.currency.toUpperCase();
   if (settings.cancellationPolicy) {
-    const preset = CANCELLATION_PRESETS[norm(settings.cancellationPolicy)];
+    const key = POLICY_NAME_ALIASES[normPolicyName(settings.cancellationPolicy)];
+    const preset = key ? CANCELLATION_PRESETS[key] : undefined;
     settings.cancellationPolicyLabel = settings.cancellationPolicy;
     // "Other" and anything unrecognised must never provision silently.
     if (preset) settings.cancellationPolicy = preset;
