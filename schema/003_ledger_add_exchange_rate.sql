@@ -1,0 +1,53 @@
+-- Carry each row's exchange rate, so a statement can convert at read time.
+--
+-- Why (Forge, 2026-12-03, after Yari's decision): the owner statement summed
+-- DOP expense rows into a total it labelled USD. Three DEMO-HOMS rows of
+-- 150/180/35 DOP produced expenseTotal 365 under a "USD" heading, where their
+-- real value was 6.20 -- roughly 59x overstated, with netIncome understated by
+-- the same gap. Every row honestly recorded its OWN currency; the aggregation
+-- added across currencies and named the result USD.
+--
+-- ownerLedgerRowFor's comment already claimed "the statement converts at read
+-- time, where the rate on the record is still available". It could not: the
+-- statement reads D1 and the rate lived only on the GHL expense record, which
+-- the statement never sees. The comment described an intention nobody had
+-- implemented. This column is what makes it true.
+--
+-- Chosen over storing the converted amount (Yari, 2026-12-03): the client can
+-- correct a wrong rate on the GHL record and the next read is right, instead of
+-- a bad rate being baked into history and needing a rewrite to undo.
+--
+-- NULL is meaningful and is NOT 1. It means "this row's currency differs from
+-- the account's and no rate was available", which the statement must refuse to
+-- fold into a total rather than treat as parity. Defaulting it to 1 would turn
+-- 150 DOP into 150 USD silently -- the very bug this fixes.
+--
+-- Rate direction: multiply. amount_minor * exchange_rate = the amount in the
+-- ACCOUNT's currency (tenant.currency, default USD). A same-currency row
+-- carries 1.
+ALTER TABLE ledger_entries ADD COLUMN exchange_rate REAL;
+
+-- NO BACKFILL. Deliberately.
+--
+-- An earlier draft of this file set exchange_rate = 1 on every USD row, with a
+-- note to substitute the account's currency "per database". That was wrong:
+-- ledger_entries carries a location_id, so ONE database serves many accounts,
+-- each with its own tenant.currency. A single literal cannot be right for all
+-- of them, and on a DOP-based account it would assert 1 USD = 1 DOP on every
+-- historical row -- the same class of error this migration exists to fix.
+--
+-- It is also unnecessary. The statement reads:
+--     COALESCE(exchange_rate, CASE WHEN currency = ?base THEN 1 ELSE 0 END)
+-- where ?base is that account's OWN currency. So a NULL on a same-currency row
+-- already converts at 1, and a NULL on a foreign row already contributes 0 and
+-- is counted in `unrated`. Backfilling would change no correct answer and could
+-- create an incorrect one.
+--
+-- Rates arrive per row, written by src/expenses.js, and the UPSERT refreshes
+-- exchange_rate on every reconcile -- so correcting the rate on the GHL record
+-- and nudging the endpoint fixes a row without any SQL.
+--
+-- To see which rows still have no rate (expected: foreign-currency expenses
+-- whose GHL record carries no converted_amount):
+--   SELECT location_id, entry_type, currency, amount_minor, description
+--     FROM ledger_entries WHERE exchange_rate IS NULL AND currency <> 'USD';

@@ -482,17 +482,40 @@ async function queryOwnerCommission(env, locationId, from, to, bookingIds) {
   return { commission: fromMinor(totalMinor), bookingCount: counted };
 }
 
-async function queryStatement(env, locationId, recipient, from, to, recipientName) {
+async function queryStatement(env, locationId, recipient, from, to, recipientName, baseCurrency = "USD") {
   // recipientName is optional -- a tenant with one owner and one manager
   // total never needs it (recipient alone already scopes the whole
   // location's owner/manager rows). A tenant with several owners or
   // managers across different properties passes it to narrow further,
   // matching ledger.js's per-property name resolution.
-  const nameClause = recipientName ? " AND recipient_name = ?5" : "";
-  const params = recipientName ? [locationId, recipient, from, to, recipientName] : [locationId, recipient, from, to];
+  const base = String(baseCurrency || "USD").toUpperCase();
+  const nameClause = recipientName ? " AND recipient_name = ?6" : "";
+  const params = recipientName
+    ? [locationId, recipient, from, to, base, recipientName]
+    : [locationId, recipient, from, to, base];
 
+  // Two totals per group, and the difference between them is the bug this
+  // fixes (Forge, 2026-12-03). The query already grouped by currency, so the
+  // ROWS were always honest; what was wrong was adding the groups together.
+  // Three DEMO-HOMS expense rows of 150/180/35 DOP were summed to 365 and
+  // printed under a "USD" heading, where their real value was 6.20.
+  //
+  //   total_minor  the group's own currency, for display next to that currency
+  //   base_minor   converted into the ACCOUNT's currency, the only figure that
+  //                may be added to a different currency's group
+  //
+  // COALESCE on the CASE, not on 1, and that is the load-bearing part. Only
+  // expenses.js writes exchange_rate; every other write path leaves it NULL.
+  // A NULL on a row already in the account's currency means "no conversion
+  // needed" and converts at 1. A NULL on a FOREIGN row means the rate is
+  // genuinely unknown, and it contributes 0 and is counted in `unrated` --
+  // never silently treated as parity, which is how 150 DOP became 150 USD.
   const summaryRes = await env.LEDGER_DB.prepare(
-    `SELECT entry_type, category, currency, SUM(amount_minor) AS total_minor, COUNT(*) AS entry_count
+    `SELECT entry_type, category, currency,
+            SUM(amount_minor) AS total_minor,
+            SUM(amount_minor * COALESCE(exchange_rate, CASE WHEN currency = ?5 THEN 1 ELSE 0 END)) AS base_minor,
+            SUM(CASE WHEN exchange_rate IS NULL AND currency <> ?5 THEN 1 ELSE 0 END) AS unrated,
+            COUNT(*) AS entry_count
      FROM ledger_entries
      WHERE location_id = ?1 AND recipient = ?2 AND created_at >= ?3 AND created_at < ?4${nameClause}
      GROUP BY entry_type, category, currency
@@ -500,7 +523,9 @@ async function queryStatement(env, locationId, recipient, from, to, recipientNam
   ).bind(...params).all();
 
   const detailRes = await env.LEDGER_DB.prepare(
-    `SELECT booking_id, invoice_number, invoice_id, entry_type, category, amount_minor, currency, description, created_at
+    `SELECT booking_id, invoice_number, invoice_id, entry_type, category, amount_minor, currency,
+            description, created_at,
+            COALESCE(exchange_rate, CASE WHEN currency = ?5 THEN 1 ELSE NULL END) AS rate
      FROM ledger_entries
      WHERE location_id = ?1 AND recipient = ?2 AND created_at >= ?3 AND created_at < ?4${nameClause}
      ORDER BY created_at DESC`
@@ -508,18 +533,34 @@ async function queryStatement(env, locationId, recipient, from, to, recipientNam
 
   const summary = (summaryRes.results || []).map(r => ({
     entryType: r.entry_type, category: r.category, currency: r.currency,
-    total: fromMinor(r.total_minor), count: r.entry_count
+    total: fromMinor(r.total_minor),
+    // What this group is worth in the account's currency. Equal to `total` on
+    // every same-currency group, which is every group on every account today.
+    totalBase: fromMinor(r.base_minor),
+    count: r.entry_count,
+    ...(Number(r.unrated) > 0 ? { unratedCount: Number(r.unrated) } : {}),
   }));
   const detail = (detailRes.results || []).map(r => ({
     bookingId: r.booking_id, invoiceNumber: r.invoice_number, invoiceId: r.invoice_id,
     entryType: r.entry_type, category: r.category,
     amount: fromMinor(r.amount_minor), currency: r.currency,
+    // Shown as stored, in its own currency, PLUS what it converted at. A row
+    // whose rate is null is a row the totals below leave out, and saying so on
+    // the row is the only way a reader can tell which one.
+    exchangeRate: r.rate == null ? null : Number(r.rate),
+    amountBase: r.rate == null ? null : round2(fromMinor(r.amount_minor) * Number(r.rate)),
     description: r.description, createdAt: r.created_at
   }));
 
+  // How many rows could not be converted, so a statement can say so instead of
+  // quietly under-reporting. Zero on every account that bills in one currency.
+  const unratedCount = summary.reduce((n, g) => n + (g.unratedCount || 0), 0);
+
   // Income total excludes pass_through/liability
   // (never this recipient's earnings) -- "what did they actually earn".
-  const incomeTotal = round2(summary.filter(s => s.category === "income").reduce((s, r) => s + r.total, 0));
+  // totalBase, not total: these add groups together, and only the converted
+  // figure may cross a currency boundary.
+  const incomeTotal = round2(summary.filter(s => s.category === "income").reduce((s, r) => s + r.totalBase, 0));
   // Expense rows are stored NEGATIVE -- expenses.js writes -Math.abs(gross), and
   // the detail table renders them as stored, with the minus sign showing. So the
   // sum is negative and the two numbers below are not interchangeable:
@@ -527,12 +568,18 @@ async function queryStatement(env, locationId, recipient, from, to, recipientNam
   //   expenseTotal is the positive magnitude, for a line that already says "(...)"
   // Negating the sum rather than taking its absolute value, so a credit posted
   // against a cost correctly REDUCES the total instead of inflating it.
-  const expenseSum = round2(summary.filter(s => s.category === "expense").reduce((s, r) => s + r.total, 0));
+  const expenseSum = round2(summary.filter(s => s.category === "expense").reduce((s, r) => s + r.totalBase, 0));
   const expenseTotal = round2(-expenseSum);
 
-  const base = { summary, detail, incomeTotal, expenseTotal, expenseSum,
-    currency: detail[0]?.currency || summary[0]?.currency || "USD" };
-  if (recipient !== "owner") return base;
+  // The account's currency, not the first row's. Taking it from detail[0] was
+  // the other half of the same bug: a statement whose first row happened to be
+  // a DOP expense would have labelled the whole document DOP, and one whose
+  // first row was USD labelled DOP rows USD. The totals are in the account's
+  // currency by construction now, so that is what the heading has to say.
+  const stmtBase = { summary, detail, incomeTotal, expenseTotal, expenseSum,
+    currency: base,
+    ...(unratedCount > 0 ? { unratedCount } : {}) };
+  if (recipient !== "owner") return stmtBase;
 
   // An owner reads one question off this: what reached me, and what came off
   // the top. The commission lives on the manager's half of the split, so it is
@@ -549,9 +596,9 @@ async function queryStatement(env, locationId, recipient, from, to, recipientNam
   // Gross is reconstructed, not read: the ledger stores the two halves, never
   // the whole. Owner share + manager share IS the rent the guest was charged.
   const rentOwner = round2(summary
-    .filter(s => s.entryType === "rent_split_owner").reduce((s, r) => s + r.total, 0));
+    .filter(s => s.entryType === "rent_split_owner").reduce((s, r) => s + r.totalBase, 0));
   return {
-    ...base,
+    ...stmtBase,
     managerCommission: commission,
     commissionBookingCount: bookingCount,
     grossRent: round2(rentOwner + commission),
@@ -746,7 +793,8 @@ async function handleStatement(request, env, recipient, tokenField) {
   const { from, to, fromLabel, toLabel, allTime } = resolveWindow(url);
   const locale = resolveLocale(url, tenant);
   const recipientName = url.searchParams.get("recipientName") || null;
-  const stmt = await queryStatement(env, locationId, recipient, from, to, recipientName);
+  const stmt = await queryStatement(env, locationId, recipient, from, to, recipientName,
+    tenant.currency || "USD");
   // Only for owners, and only on the JSON view: the HTML statement is one
   // recipient's document and has no picker to fill.
   const owners = recipient === "owner" && (url.searchParams.get("format") || "html") === "json"

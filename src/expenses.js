@@ -22,7 +22,10 @@
 // could never have done because nothing fires for a record that stopped
 // qualifying.
 import { moneyOf, fetchExpenseRecords } from "./manager-pl.js";
-import { fetchAllObjectRecords, fetchContactName } from "./ghl.js";
+import {
+  fetchAllObjectRecords, fetchContactName, createObjectRecord, updateObjectRecord,
+  fetchAssociations, linkIfPossible,
+} from "./ghl.js";
 
 const json = (body, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
@@ -93,7 +96,7 @@ export function ownerNameFor(record, propertyNames, tenant, contactNames = new M
   return (propertyName && tenant?.propertyOwnerNames?.[propertyName]) || tenant?.ownerName || null;
 }
 
-export function ownerLedgerRowFor(record, recordId, ownerName = null) {
+export function ownerLedgerRowFor(record, recordId, ownerName = null, baseCurrency = "USD") {
   const p = record?.properties || {};
 
   const paidBy = String(p.paid_by || "").toLowerCase();
@@ -113,11 +116,39 @@ export function ownerLedgerRowFor(record, recordId, ownerName = null) {
   const paidOn = p.paid_on ? String(p.paid_on).slice(0, 10) : null;
   if (!paidOn) return { skip: "no_paid_on" };
 
-  // Stored in the currency it was incurred in, with no conversion here. The
-  // statement converts at read time (see #104), where the rate on the record is
-  // still available and where one wrong rate can be corrected by re-reading
-  // rather than by rewriting history.
+  // Stored in the currency it was incurred in, with no conversion here, PLUS
+  // the rate to convert it by. The statement converts at read time, where one
+  // wrong rate is corrected by fixing the GHL record and re-reading rather than
+  // by rewriting history (Yari, 2026-12-03, choosing this over storing the
+  // converted amount).
+  //
+  // Until 2026-12-03 the comment here claimed the statement already converted
+  // "where the rate on the record is still available". It was not available:
+  // the statement reads D1, the rate lived only on the GHL expense record, and
+  // nothing carried it across. So three DOP rows were summed into a total
+  // labelled USD -- 365 against a true 6.20. The rate now travels with the row,
+  // which is what makes that sentence true.
   const currency = (p.currency ? String(p.currency) : "USD").toUpperCase();
+  const base = String(baseCurrency || "USD").toUpperCase();
+
+  // Same derivation as managerExpenseOf in manager-pl.js, and deliberately the
+  // same order: converted_amount first, exchange_rate as the fallback. The two
+  // statements must never disagree about what one expense is worth, and they
+  // can only be sure of that by computing it the same way from the same fields.
+  //
+  // null is NOT 1. A foreign row with no rate is left unrated so the statement
+  // refuses to fold it into a total; treating it as parity is exactly how
+  // 150 DOP became 150 USD.
+  let exchangeRate = null;
+  if (currency === base) {
+    exchangeRate = 1;
+  } else {
+    const convertedGross = moneyOf(p.converted_amount);
+    if (convertedGross !== null && gross) exchangeRate = convertedGross / gross;
+    else if (Number.isFinite(Number(p.exchange_rate)) && Number(p.exchange_rate) > 0) {
+      exchangeRate = Number(p.exchange_rate);
+    }
+  }
 
   return {
     row: {
@@ -129,6 +160,7 @@ export function ownerLedgerRowFor(record, recordId, ownerName = null) {
       recipientName: ownerName,
       amountMinor: -Math.abs(toMinor(gross)),
       currency,
+      exchangeRate,
       description: p.expense_name || p.line_item_description || "Expense",
       paidOn,
     },
@@ -137,30 +169,195 @@ export function ownerLedgerRowFor(record, recordId, ownerName = null) {
 
 const UPSERT = `INSERT INTO ledger_entries
     (location_id, booking_id, invoice_number, invoice_id, recipient, recipient_name,
-     category, entry_type, amount_minor, currency, description, source, reference, created_at)
-  VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'expense_approved', ?10, ?11)
+     category, entry_type, amount_minor, currency, description, source, reference, created_at,
+     exchange_rate)
+  VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'expense_approved', ?10, ?11, ?12)
   ON CONFLICT(booking_id, entry_type, reference) DO UPDATE SET
     amount_minor = excluded.amount_minor,
     currency     = excluded.currency,
     description  = excluded.description,
     recipient_name = excluded.recipient_name,
-    created_at   = excluded.created_at`;
+    created_at   = excluded.created_at,
+    exchange_rate = excluded.exchange_rate`;
+
+// ---- the GHL object row ----------------------------------------------------
+//
+// Why this exists (Yari, 2026-12-01: "the object is the source of truth", and
+// 2026-12-03: finish it): the owner statement is to be built from the GHL
+// objects, not from D1. Every other money row already lands in
+// custom_objects.payments -- ledger.js writes one per entry type on settlement
+// -- but an owner-borne EXPENSE only ever reached D1. So an owner statement
+// read from the objects showed the owner's income and none of their costs,
+// which is worse than showing nothing: it reads as a complete statement.
+//
+// It also matters for the dashboard's owner isolation, which scopes by the
+// payment_owner association (owner-scope-reference.mjs). A row with no
+// Payments record has no association, so it is invisible to a correctly
+// scoped owner view no matter what the statement code does.
+//
+// PREREQUISITE, and it is a hard one. The Payments object's SINGLE_OPTIONS
+// fields do not yet carry the values this writes (checked live on DEMO-HOMS,
+// 2026-12-03):
+//
+//   payment_type (Entry Type)  has 26 options, none of them expense_owner
+//   category (Category)        has income/liability/pass_through/shadow, no expense
+//
+// GHL STORES an off-list value on a SINGLE_OPTIONS field rather than rejecting
+// it (reference_ghl_field_value_validation), so writing these before the
+// options exist would appear to work and then silently fail every GHL-side
+// filter and dropdown on those fields -- the failure shape that has cost this
+// system the most. Both options must be added to the Payments object, and
+// carried in the DEMO-HOMS snapshot so client accounts inherit them, BEFORE
+// this is deployed.
+export const EXPENSE_PAYMENT_PREFIX = "expense:";
+
+// The amount that goes on the object row.
+//
+// D1 keeps the native amount plus a rate, because a rate can be corrected and
+// re-read. The Payments object has nowhere to put a rate -- amount is a bare
+// MONETORY field with no currency companion -- so the object row has to carry
+// the value already converted into the account's currency, or it misrepresents
+// a DOP cost as the same number of dollars.
+//
+// An unrated foreign expense is therefore SKIPPED, not written at a guessed
+// rate and not written at its face value. Reported as `unconverted` so it shows
+// up as a gap somebody can fix on the record, which is the same refusal
+// manager-pl.js makes for the same reason.
+function objectAmountFor(row) {
+  if (row.exchangeRate == null) return null;
+  return Math.abs(Math.round(row.amountMinor * row.exchangeRate) / 100);
+}
+
+/**
+ * Make custom_objects.payments agree with the qualifying owner expenses.
+ *
+ * Same contract as the D1 half: not "apply this change" but "end up correct",
+ * because the webhook that triggers it cannot say what changed.
+ *
+ * `want` is the Map<recordId, row> the D1 pass built, so the two halves can
+ * never disagree about which expenses qualify.
+ */
+export async function syncOwnerExpensePayments(pit, locationId, want, {
+  ownerContactIds = new Map(), associations = null,
+  // Injected so this is testable without the network. Same shape as the real
+  // ghl.js exports, and defaulted to them -- a caller passes nothing.
+  deps = { fetchAllObjectRecords, createObjectRecord, updateObjectRecord, fetchAssociations, linkIfPossible },
+} = {}) {
+  const {
+    fetchAllObjectRecords: readAll, createObjectRecord: create,
+    updateObjectRecord: update, fetchAssociations: readAssoc, linkIfPossible: link,
+  } = deps;
+  // Read the records themselves, NOT records/search: that index runs 4-8s
+  // behind a confirmed write, so a retry moments later would find nothing and
+  // create a second row for the same expense. Statements SUM these, so a
+  // duplicate is not untidiness, it is twice the cost deducted from an owner.
+  const existing = new Map();
+  for (const rec of await readAll(pit, locationId, "custom_objects.payments")) {
+    const ref = rec?.properties?.payment_reference;
+    if (ref && String(ref).startsWith(EXPENSE_PAYMENT_PREFIX)) existing.set(ref, rec);
+  }
+
+  const assoc = associations ?? await readAssoc(pit, locationId).catch(() => null);
+  const written = [];
+  const unconverted = [];
+  const unlinked = [];
+
+  for (const [recordId, row] of want) {
+    const reference = `${EXPENSE_PAYMENT_PREFIX}${recordId}`;
+    const amount = objectAmountFor(row);
+    if (amount === null) {
+      unconverted.push({ recordId, currency: row.currency,
+        reason: "no converted_amount or exchange_rate on the expense record" });
+      continue;
+    }
+
+    const properties = {
+      payment_reference: reference,
+      payment_type: row.entryType,          // expense_owner -- see PREREQUISITE
+      recipient: row.recipient,
+      recipient_name: row.recipientName || "",
+      category: row.category,               // expense -- see PREREQUISITE
+      amount: { value: amount, currency: "default" },
+      payment_status: "paid",
+      // An expense is never payable income, so it never clears for payout.
+      cleared_for_payout: "no",
+      processed_at: row.paidOn,
+      notes: row.description,
+    };
+
+    const already = existing.get(reference);
+    if (already) {
+      // Updated rather than skipped: an approved expense can still have its
+      // amount or date corrected, and the object row has to follow or the two
+      // statements disagree.
+      await update(pit, locationId, "custom_objects.payments", already.id, properties);
+      written.push({ recordId, paymentId: already.id, action: "updated" });
+      continue;
+    }
+
+    const payment = await create(pit, locationId, "custom_objects.payments", properties);
+    written.push({ recordId, paymentId: payment.id, action: "created" });
+
+    // Without this link the row exists and no owner can see it: the dashboard
+    // scopes by relation, and a correctly scoped owner view shows only what is
+    // linked to them.
+    const ownerContactId = ownerContactIds.get(recordId);
+    if (ownerContactId && assoc) {
+      const linked = await link(pit, locationId, assoc,
+        "custom_objects.payments", payment.id, "contact", ownerContactId, "payment_owner");
+      if (!linked.linked) unlinked.push({ recordId, paymentId: payment.id, reason: linked.reason,
+        consequence: "this expense will not appear on the owner's objects-based statement" });
+    } else if (!ownerContactId) {
+      unlinked.push({ recordId, paymentId: payment.id, reason: "no owner contact resolved",
+        consequence: "this expense will not appear on the owner's objects-based statement" });
+    }
+  }
+
+  // An expense un-approved, re-attributed to the manager, or emptied of its
+  // amount. The row is zeroed rather than deleted: a SUM over a 0 is correct,
+  // and the Worker has no delete path for object records on purpose -- an
+  // automated webhook deleting records in a client's account is a much bigger
+  // capability than retracting a figure. The row stays visible, which is a real
+  // cost (a 0.00 line an owner can see) and the reason it is worth telling Yari
+  // about rather than deciding quietly.
+  const retracted = [];
+  for (const [ref, rec] of existing) {
+    const recordId = ref.slice(EXPENSE_PAYMENT_PREFIX.length);
+    if (want.has(recordId)) continue;
+    if (Number(rec?.properties?.amount?.value ?? rec?.properties?.amount ?? 0) === 0) continue;
+    await update(pit, locationId, "custom_objects.payments", rec.id, {
+      amount: { value: 0, currency: "default" },
+      notes: `RETRACTED - this expense no longer qualifies. ${rec?.properties?.notes || ""}`.trim(),
+    });
+    retracted.push({ recordId, paymentId: rec.id });
+  }
+
+  return { written: written.length, retracted: retracted.length, unconverted, unlinked, detail: written };
+}
 
 // Make the ledger match what the Expenses object currently says, for one
 // location. Not "apply this change" -- there is no way to know what changed --
 // but "end up correct either way", which is the only thing a nudge can promise.
 export async function reconcileOwnerExpenses(env, locationId, records, {
   propertyNames = new Map(), propertyOwners = new Map(), contactNames = new Map(), tenant = null,
+  pit = null, associations = null,
 } = {}) {
+  // The account's own currency is the base every row converts to. Not a
+  // request parameter: the rate is stored at write time and has to mean one
+  // fixed thing, or the same row converts differently depending on who reads it.
+  const baseCurrency = String(tenant?.currency || "USD").toUpperCase();
   const want = new Map();
+  const ownerContactIds = new Map();
   const skipped = {};
   for (const rec of records) {
     const id = rec?.id;
     if (!id) continue;
     const { row, skip } = ownerLedgerRowFor(
-      rec, id, ownerNameFor(rec, propertyNames, tenant, contactNames, propertyOwners));
+      rec, id, ownerNameFor(rec, propertyNames, tenant, contactNames, propertyOwners), baseCurrency);
     if (skip) { skipped[skip] = (skipped[skip] || 0) + 1; continue; }
     want.set(id, row);
+    const ownerId = ownerContactIdsFor(rec, propertyOwners)[0];
+    if (ownerId) ownerContactIds.set(id, ownerId);
   }
 
   for (const row of want.values()) {
@@ -171,7 +368,8 @@ export async function reconcileOwnerExpenses(env, locationId, records, {
     await env.LEDGER_DB.prepare(UPSERT).bind(
       locationId, row.bookingId, row.recipient, row.recipientName,
       row.category, row.entryType, row.amountMinor, row.currency,
-      row.description, row.reference, `${row.paidOn}T00:00:00.000Z`
+      row.description, row.reference, `${row.paidOn}T00:00:00.000Z`,
+      row.exchangeRate
     ).run();
   }
 
@@ -194,7 +392,21 @@ export async function reconcileOwnerExpenses(env, locationId, records, {
     ).bind(locationId, ref).run();
   }
 
-  return { posted: want.size, removed: stale.length, skipped };
+  // The objects half. Second, deliberately: D1 is what the manager statement
+  // and /reports already read, so it must be correct even if GHL is refusing
+  // writes. A failure here is reported, not thrown -- the ledger write has
+  // already succeeded and throwing would mark the workflow run failed and
+  // invite a retry that redoes work which did land.
+  let objects = null;
+  if (pit) {
+    try {
+      objects = await syncOwnerExpensePayments(pit, locationId, want, { ownerContactIds, associations });
+    } catch (err) {
+      objects = { error: err.message };
+    }
+  }
+
+  return { posted: want.size, removed: stale.length, skipped, baseCurrency, ...(objects ? { objects } : {}) };
 }
 
 export async function handleExpenseApproved(request, env) {
@@ -280,7 +492,7 @@ export async function handleExpenseApproved(request, env) {
   }
 
   const result = await reconcileOwnerExpenses(env, locationId, records,
-    { propertyNames, propertyOwners, contactNames, tenant });
+    { propertyNames, propertyOwners, contactNames, tenant, pit });
   // 200 even when nothing was posted, deliberately. This is a workflow step: a
   // non-2xx marks the run failed in GHL and invites a retry that would do the
   // same work to the same effect.

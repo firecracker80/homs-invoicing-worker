@@ -41,8 +41,16 @@ function makeDb({ owner, commissionMinor, onCommissionQuery, ownerNames = [] }) 
                 const by = new Map();
                 for (const r of owner) {
                   const k = `${r.entry_type}|${r.category}|${r.currency}`;
-                  const prev = by.get(k) || { ...r, total_minor: 0, entry_count: 0 };
+                  const prev = by.get(k) || { ...r, total_minor: 0, base_minor: 0, unrated: 0, entry_count: 0 };
                   prev.total_minor += r.amount_minor;
+                  // The real query also returns the amount converted into the
+                  // account's currency (params[4]), because that is the only
+                  // figure the statement may add across currencies. A row in
+                  // the account's own currency converts at 1; a foreign row
+                  // with no rate contributes 0 and is counted as unrated.
+                  const rate = r.exchange_rate ?? (r.currency === params[4] ? 1 : null);
+                  prev.base_minor += r.amount_minor * (rate ?? 0);
+                  if (rate === null) prev.unrated += 1;
                   prev.entry_count += 1;
                   by.set(k, prev);
                 }

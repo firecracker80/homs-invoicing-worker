@@ -76,13 +76,13 @@ const {
 // ---- 5. the rendered page, with rows shaped like the real ones ------
 // The guard the earlier test did not have: every row carries a description.
 const rows = [
-  { entry_type: "rent_split_manager", category: "income", currency: "USD", total_minor: 11100, entry_count: 1,
+  { entry_type: "rent_split_manager", category: "income", currency: "USD", total_minor: 11100, base_minor: 11100, unrated: 0, entry_count: 1,
     booking_id: "BK-R", amount_minor: 11100, description: "Rent split 15% of $740.00", created_at: "2026-09-30T02:00:00.000Z" },
-  { entry_type: "cancellation_rent_refund_manager", category: "income", currency: "USD", total_minor: -11100, entry_count: 1,
+  { entry_type: "cancellation_rent_refund_manager", category: "income", currency: "USD", total_minor: -11100, base_minor: -11100, unrated: 0, entry_count: 1,
     booking_id: "BK-R", amount_minor: -11100,
     description: "Rent income reversed on cancellation (manager share) — under_120h — refund to be issued manually",
     created_at: "2026-09-30T03:00:00.000Z" },
-  { entry_type: "cancellation_charge_manager", category: "income", currency: "USD", total_minor: 2775, entry_count: 1,
+  { entry_type: "cancellation_charge_manager", category: "income", currency: "USD", total_minor: 2775, base_minor: 2775, unrated: 0, entry_count: 1,
     booking_id: "BK-R", amount_minor: 2775, description: "Cancellation charge 75% (under_120h), manager share",
     created_at: "2026-09-30T03:00:00.000Z" },
 ];
