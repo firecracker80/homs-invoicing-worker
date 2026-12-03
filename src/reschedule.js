@@ -526,6 +526,10 @@ export async function handleReschedule(request, env) {
     const droppedNights = Math.max((snapshot.stay?.nights ?? 0) - newNights, 0);
     const { tier, chargePct, hoursUntil } = cancellationTier(snapshot.stay.checkIn, Date.now(), tenant, body.override, {
       nights: droppedNights,
+      // The band is chosen by how long the BOOKING is, not by how much of it is
+      // being dropped -- shortening a 100-night stay does not turn it into a
+      // 40-night one. `nights` above stays the pricing basis.
+      stayNights: snapshot.stay?.nights,
       nightlyRate: snapshot.stay?.nightlyRate,
       rentBasis: lostRent,
       bookedAtMs: Date.parse(snapshot.createdAt ?? ""),

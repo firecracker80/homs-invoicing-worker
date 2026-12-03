@@ -78,6 +78,29 @@ export const MANUAL_SUFFIX = " — refund to be issued manually";
 // zero. They are occupying it, it cannot be resold, and "each night they stay"
 // is how every policy in this file words it. Capped at the stay, so a
 // cancellation recorded late can never charge for more nights than were sold.
+// Which length decides the BAND, as opposed to the money.
+//
+// `stay.nights` carries two different meanings depending on the caller, and
+// that is what made the bug below possible. A cancellation passes the whole
+// stay. A RESCHEDULE passes the DROPPED nights, deliberately -- the dropped
+// nights are the pricing basis, because the nights being kept are still being
+// paid for in full (src/reschedule.js).
+//
+// Band selection must never use the dropped nights. Found by Cadence
+// 2026-12-03: a 100-night stay shortened by 40 nights was priced as MID-TERM,
+// because bandFor() saw 40, while cancelling that same stay outright is LONG
+// TERM. A 60-night stay dropping 10 fell off the bands entirely onto the
+// short-stay ladder. The stay's length is a fact about the booking; it does not
+// change because somebody shortened it.
+//
+// So the caller now says which is which: `stayNights` is the booking's own
+// length, `nights` stays the pricing basis. A cancellation sends only `nights`
+// and resolves to the same value it always did, so nothing it does changes.
+function bandNightsOf(stay) {
+  const declared = Number(stay?.stayNights);
+  return Number.isFinite(declared) && declared > 0 ? declared : Number(stay?.nights);
+}
+
 function elapsedNights(hoursUntil, totalNights) {
   if (!(hoursUntil < 0)) return 0;
   const total = Number(totalNights);
@@ -100,7 +123,7 @@ function pctForTier(tier, stay, hoursUntil = 0) {
   // "spent + 30" is the mid-term notice period: pay through the notice from
   // the day it was given.
   const nights = tier.spent
-    ? elapsedNights(hoursUntil, stay?.nights) + (Number(tier.plusNights) || 0)
+    ? elapsedNights(hoursUntil, bandNightsOf(stay)) + (Number(tier.plusNights) || 0)
     : (Number(tier.nights) || 0);
   const kept = Math.min(nights * nightlyRate, basis);
   const remainder = basis - kept;
@@ -147,11 +170,13 @@ function withinGrace(policy, stay, nowMs, anchorMs) {
 // reaches this function at all, so nothing changes for a short-stay account.
 function bandTier(band, policy, stay, nowMs, hoursUntil, anchorMs) {
   const at = round2(hoursUntil);
-  // The grace period is deliberately kept across every band. A month-long
-  // booking made by mistake is at least as worth undoing as a weekend, and a
-  // band that dropped it would silently remove a protection those stays have
-  // today. ASSUMPTION, flagged for Yari: she specified the bands, not whether
-  // grace survives into them. A band can override it with its own grace line.
+  // The grace period carries into every band. CONFIRMED by Yari 2026-12-03,
+  // after she was asked directly: she had specified the bands but not this, and
+  // the code had kept it as a flagged assumption until she answered.
+  //
+  // So a month-long or year-long booking made by mistake can still be undone
+  // within 24h of confirming, on the same terms as a weekend. A band may still
+  // override it with its own grace line; nothing drops it by default.
   if (withinGrace(policy, stay, nowMs, anchorMs)) return { tier: "grace_period", chargePct: 0, hoursUntil: at };
 
   // Long term: a penalty percentage, and ONE formula either side of check-in.
@@ -209,7 +234,7 @@ export function cancellationTier(checkInDateStr, nowMs, tenant, override, stay) 
     // Priced by stay length first, when the account states bands for it. A
     // band with no usable rule (no penalty, no tiers, no notice) falls through
     // to the short-stay tiers rather than pricing at zero.
-    const band = bandFor(policy, stay?.nights);
+    const band = bandFor(policy, bandNightsOf(stay));
     if (band && (band.penalty || band.tiers.length || band.noticeNights != null)) {
       return bandTier(band, policy, stay, nowMs, hoursUntil, anchor);
     }

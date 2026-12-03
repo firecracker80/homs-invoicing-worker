@@ -201,11 +201,11 @@ const tierFor = (nights, hoursBeforeCheckIn, { rate = 100 } = {}) => {
   console.log("13) No penalty configured means no invented rate");
 }
 
-// ---- 14. grace still reaches a long stay -----------------------------
-// ASSUMPTION flagged for Yari: she specified the bands, not whether grace
-// survives into them. Keeping it preserves what these stays have today, and
-// dropping it would silently remove a protection. Pinned so the decision is
-// visible rather than accidental.
+// ---- 14. grace reaches a long stay ----------------------------------
+// CONFIRMED by Yari 2026-12-03. This was a flagged assumption -- she had
+// specified the bands but not whether grace survived into them -- and the
+// answer is that it does. Kept pinned, because a decision somebody made is
+// exactly the thing a later refactor should not quietly reverse.
 {
   const bookedAtMs = ANCHOR - 200 * HOUR;
   const t = cancellationTier(CHECK_IN, bookedAtMs + 2 * HOUR, tenant, null, {
@@ -213,7 +213,78 @@ const tierFor = (nights, hoursBeforeCheckIn, { rate = 100 } = {}) => {
   });
   assert.strictEqual(t.tier, "grace_period",
     "a 120-night booking made by mistake is at least as worth undoing as a weekend");
-  console.log("14) The grace period still applies inside every band (assumption, flagged)");
+  console.log("14) The grace period applies inside every band (confirmed, not assumed)");
+}
+
+// ---- 15. THE RESCHEDULE DEFECT: the band follows the STAY, not the drop ----
+// Found by Cadence 2026-12-03 in review, after this shipped. reschedule.js
+// passes the DROPPED nights as `nights`, deliberately -- they are the pricing
+// basis. But bandFor() read the same field, so the band was chosen by how much
+// was dropped. Shortening a stay appeared to change how long the stay was.
+//
+// A 100-night booking shortened by 40, ten days out. 100 nights is long term
+// (20% of the unused rent). 40 nights looks mid-term, which keeps the first 30
+// of the 40 dropped nights -- 0.75 of the dropped rent instead of 0.20.
+{
+  const t = cancellationTier(CHECK_IN, ANCHOR - 10 * DAY, tenant, null, {
+    nights: 40,            // dropped nights: the pricing basis
+    stayNights: 100,       // the booking's own length: what picks the band
+    nightlyRate: 100,
+    rentBasis: 4000,       // lostRent
+    bookedAtMs: ANCHOR - 400 * DAY,
+  });
+  assert.strictEqual(t.tier, "longterm_penalty",
+    "a 100-night booking is long term however much of it is being dropped");
+  assert.strictEqual(round2(t.chargePct * 4000), 800, "20% of the dropped rent, not 75% of it");
+  assert.notStrictEqual(round2(t.chargePct * 4000), 3000,
+    "3000 is what the mid-term band would have kept -- the old answer");
+  console.log("15) Shortening a 100-night stay is priced long term, not mid-term");
+}
+
+// ---- 16. and the other direction: the band is not LOST --------------------
+// A 60-night stay dropping 10 fell off the bands entirely, because 10 is under
+// 28, and landed on the short-stay ladder -- which at ten days out is a FULL
+// REFUND. A mid-term booking could be shortened for free.
+{
+  const t = cancellationTier(CHECK_IN, ANCHOR - 10 * DAY, tenant, null, {
+    nights: 10, stayNights: 60, nightlyRate: 100, rentBasis: 1000,
+    bookedAtMs: ANCHOR - 400 * DAY,
+  });
+  assert.strictEqual(t.tier, "midterm_under_720h", "60 nights is mid-term, dropping 10 does not change that");
+  assert.notStrictEqual(t.tier, "full_refund", "which is what it used to be -- free to shorten");
+  // They still owe the first 30 nights of a mid-term stay, and all 10 dropped
+  // nights sit inside that, so the whole dropped amount is kept.
+  assert.strictEqual(t.chargePct, 1, "the dropped nights are all inside the 30 they owe");
+  console.log("16) A mid-term stay keeps its band when shortened -- not a free reschedule");
+}
+
+// ---- 17. a plain cancellation is untouched by the new field --------------
+// `stayNights` is absent on every cancellation, so it must resolve to exactly
+// what it resolved to before, or the fix changes the path it was not meant to.
+{
+  const withOut = cancellationTier(CHECK_IN, ANCHOR - 10 * DAY, tenant, null, {
+    nights: 100, nightlyRate: 100, rentBasis: 10000, bookedAtMs: ANCHOR - 400 * DAY,
+  });
+  const withSame = cancellationTier(CHECK_IN, ANCHOR - 10 * DAY, tenant, null, {
+    nights: 100, stayNights: 100, nightlyRate: 100, rentBasis: 10000, bookedAtMs: ANCHOR - 400 * DAY,
+  });
+  assert.deepStrictEqual(withOut, withSame,
+    "omitting stayNights is identical to passing the stay's own length");
+  assert.strictEqual(withOut.tier, "longterm_penalty");
+  console.log("17) Cancellations, which never send stayNights, are unchanged");
+}
+
+// ---- 18. a nonsense stayNights falls back rather than mispricing ---------
+{
+  for (const bad of [0, -5, NaN, null, undefined, "sixty"]) {
+    const t = cancellationTier(CHECK_IN, ANCHOR - 10 * DAY, tenant, null, {
+      nights: 100, stayNights: bad, nightlyRate: 100, rentBasis: 10000,
+      bookedAtMs: ANCHOR - 400 * DAY,
+    });
+    assert.strictEqual(t.tier, "longterm_penalty",
+      "an unusable stayNights falls back to nights instead of dropping the band");
+  }
+  console.log("18) An unusable stayNights falls back to the pricing nights");
 }
 
 function round2(n) { return Math.round(n * 100) / 100; }
