@@ -530,6 +530,10 @@ export async function handleReschedule(request, env) {
       // being dropped -- shortening a 100-night stay does not turn it into a
       // 40-night one. `nights` above stays the pricing basis.
       stayNights: snapshot.stay?.nights,
+      // How many nights the guest is KEEPING. The dropped nights are the tail
+      // of the stay, so a notice period or penalty that charges for nights
+      // already used must not charge them against that tail as well.
+      keptNights: newNights,
       nightlyRate: snapshot.stay?.nightlyRate,
       rentBasis: lostRent,
       bookedAtMs: Date.parse(snapshot.createdAt ?? ""),

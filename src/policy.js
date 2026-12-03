@@ -53,6 +53,15 @@ export function nativeCancellationPolicy(tenant) {
   // time and there is nothing to re-derive here; re-deriving would be a second
   // implementation of the same rules, free to disagree with the first.
   if (p.bands && Object.keys(p.bands).length) out.bands = p.bands;
+  // Tri-state and carried through deliberately: true refunds the cleaning fee
+  // on a documented exception after check-in, false keeps it, and undefined
+  // means the client never said -- which calcCancellation reports rather than
+  // deciding silently. A missing field here is why parsing the clause was not
+  // enough: this function REBUILDS the policy, so anything it does not name is
+  // dropped between the parser and the money.
+  if (typeof p.exceptionRefundsCleaning === "boolean") {
+    out.exceptionRefundsCleaning = p.exceptionRefundsCleaning;
+  }
   return out;
 }
 
@@ -290,10 +299,12 @@ export function airbnbPolicyKey(text) {
 export function parseCancellationPolicy(text) {
   const tiers = [];
   let checkedInChargePct = 0;
+  // null = the client has not stated a rule. See the exception clause below.
+  let exceptionRefundsCleaning = null;
   let grace = null;
   const unparsed = [];
   let raw = String(text ?? "").trim();
-  if (!raw || /^(none|ninguna|no)$/i.test(raw)) return { tiers, checkedInChargePct, grace, unparsed };
+  if (!raw || /^(none|ninguna|no)$/i.test(raw)) return { tiers, checkedInChargePct, grace, unparsed, exceptionRefundsCleaning };
 
   // Band lines come out BEFORE anything else, and that order is load-bearing.
   // The short-stay parser splits on commas, so a band left in place has its
@@ -324,6 +335,25 @@ export function parseCancellationPolicy(text) {
   const withBands = (out) => (Object.keys(bands).length ? { ...out, bands } : out);
 
   for (const part of raw.split(/[,;\n]+/).map(p => p.trim()).filter(Boolean)) {
+    // "exception refunds cleaning" / "exception keeps cleaning" -- what a
+    // DOCUMENTED EXCEPTION (override: full_refund) does with the cleaning fee
+    // when the guest has already checked in.
+    //
+    // Yari, 2026-12-03, after Cadence found the code was deciding this for
+    // everybody: "exceptions after check-in cleaning fee we will leave it up
+    // to the client." So it is stated HERE, beside the client's other refund
+    // rules, rather than hard-coded or hidden in a separate config field.
+    //
+    // Unstated stays unstated -- null, not false. The default lives in
+    // cancellation.js where it can report that it WAS a default; a false here
+    // would be indistinguishable from a client who chose to keep the fee.
+    const exc = part.match(
+      /^exceptions?\s+(refunds?|keeps?|retains?)\s+(?:the\s+)?(?:cleaning|limpieza)(?:\s+fee)?$/i);
+    if (exc) {
+      exceptionRefundsCleaning = /^refund/i.test(exc[1]);
+      continue;
+    }
+
     // "grace 24h/7d" -- full refund within 24h of booking, as long as check-in
     // is still 7+ days away. Only ever one, and it beats every tier.
     const g = part.match(/^grace\s+(\d+(?:\.\d+)?)\s*([a-z]+)\s*\/\s*(\d+(?:\.\d+)?)\s*([a-z]+)$/i);
@@ -351,7 +381,7 @@ export function parseCancellationPolicy(text) {
     }
   }
   tiers.sort((a, b) => a.underHours - b.underHours);
-  return withBands({ tiers, checkedInChargePct, grace, unparsed });
+  return withBands({ tiers, checkedInChargePct, grace, unparsed, exceptionRefundsCleaning });
 }
 
 // The Pet Fee line GHL adds, by name. Clients start in the DR, so Spanish

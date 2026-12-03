@@ -122,8 +122,39 @@ function pctForTier(tier, stay, hoursUntil = 0) {
   // A fixed count ("keep 1 night"), or the nights already spent, or both --
   // "spent + 30" is the mid-term notice period: pay through the notice from
   // the day it was given.
+  // WHERE the charged nights sit in the stay, not just how many there are.
+  //
+  // Found by Cadence 2026-12-03, in the fix for her first defect. A `spent`
+  // tier (a mid-term notice, a long-term penalty) charges for nights the guest
+  // has ALREADY USED plus any notice. Those nights are at the START of the
+  // stay. On a RESCHEDULE the basis is the DROPPED nights, which are at the
+  // END. Charging the start against the end double-charges the guest for
+  // nights they are still paying for in the shortened stay.
+  //
+  //   60n mid-term, 10 nights in, shortened to 40: the guest owes through
+  //   night 40 (10 spent + 30 notice). The dropped nights are 41-60, every one
+  //   of them past what is owed, so the drop costs nothing. It charged all 20.
+  //   Shortened to 20 instead, nights 21-40 ARE owed: 20 of the 40 dropped.
+  //
+  // So the overlap is what counts: how much of "owed through night N" falls
+  // inside the dropped tail. keptNights is 0 for a cancellation, where the
+  // whole stay is the dropped tail and this reduces to what it always was.
+  //
+  // Only `spent` tiers are position-aware, and that is now a decision, not an
+  // omission. The before-check-in tiers keep the nights they charge out of the
+  // dropped pool -- shorten a 60-night stay to 50 inside the 30-day window and
+  // all 10 dropped nights are forfeit, because the tier keeps 30 and charges
+  // them against the 10. CONFIRMED by Yari 2026-12-03 when the alternative was
+  // put to her (charge what a cancellation would: 30 of 60 is 50%, so 5 nights
+  // of the 10). Kept as it is, and consistent with the short-stay "1n" tier,
+  // which does the same. Do not "fix" this to match reschedule.js's comment.
+  const stayNights = bandNightsOf(stay);
+  const keptNights = Math.max(0, Number(stay?.keptNights) || 0);   // a negative would ADD nights
   const nights = tier.spent
-    ? elapsedNights(hoursUntil, bandNightsOf(stay)) + (Number(tier.plusNights) || 0)
+    ? Math.max(0, Math.min(
+        elapsedNights(hoursUntil, stayNights) + (Number(tier.plusNights) || 0),
+        Number.isFinite(stayNights) && stayNights > 0 ? stayNights : Infinity,
+      ) - keptNights)
     : (Number(tier.nights) || 0);
   const kept = Math.min(nights * nightlyRate, basis);
   const remainder = basis - kept;
@@ -307,7 +338,29 @@ export function calcCancellation(snapshot, nowMs, tenant, override) {
   // testing the string would have quietly refunded the cleaning fee on exactly
   // the longest stays.
   const checkedIn = hoursUntil < 0;
-  const cleaningRefund = checkedIn ? 0 : cleaning;
+
+  // A DOCUMENTED EXCEPTION after check-in is the one case the clock does not
+  // settle, and it is the client's call, not this calculation's.
+  //
+  // Yari, 2026-12-03: "exceptions after check-in cleaning fee we will leave it
+  // up to the client." Found by Cadence: this file's own header documents
+  // override "full_refund" as refunding rent + cleaning + deposit, but the
+  // checked-in rule kept the fee regardless -- one answer hard-coded for every
+  // client, in the single place a client is deliberately making an exception.
+  //
+  // Stated in their policy sentence as "exception refunds cleaning" or
+  // "exception keeps cleaning". UNSTATED keeps it: the property was occupied
+  // and the cleaner still has to be paid, and it is what every account does
+  // today, so nothing moves until a client opts in. The default is REPORTED,
+  // not silent -- `cleaningRuleDefaulted` says nobody chose, which is exactly
+  // what made this defect invisible in the first place.
+  const isException = tier === "exception_full_refund";
+  const stated = isLegacyPolicy(tenant)
+    ? null
+    : (nativeCancellationPolicy(tenant)?.exceptionRefundsCleaning ?? null);
+  const exceptionRefundsCleaning = isException && checkedIn && stated === true;
+
+  const cleaningRefund = !checkedIn || exceptionRefundsCleaning ? cleaning : 0;
   const cleaningRetained = round2(cleaning - cleaningRefund);
   const cleaningRetainedTo = snapshot.payout.cleaningFeeTo === "owner" ? "owner" : "manager";
 
@@ -316,6 +369,13 @@ export function calcCancellation(snapshot, nowMs, tenant, override) {
     charge, rentRefund,
     cleaningRefund,
     cleaningRetained,
+    // Which rule decided the cleaning fee, and whether anybody actually chose it.
+    cleaningRule: !checkedIn
+      ? "refunded_before_check_in"
+      : isException
+        ? (exceptionRefundsCleaning ? "exception_refunds_client_rule" : "exception_keeps")
+        : "kept_after_check_in",
+    ...(isException && checkedIn && stated === null ? { cleaningRuleDefaulted: true } : {}),
     // Named only when there is something to attribute, so a reader is never
     // told who gets a fee that nobody is keeping.
     ...(cleaningRetained > 0 ? { cleaningRetainedTo } : {}),
