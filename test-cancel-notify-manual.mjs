@@ -60,12 +60,26 @@ const { handleCancel } = await import("./src/cancellation.js");
 const env = { TENANTS: kv, BOOKINGS: kv, ADMIN_SECRET: "admin123" };
 await kv.put(LOC, JSON.stringify(tenant));
 
+// The clock this file was written against. Its comment below says "cancellations
+// now (2026-09-29)", and its check-in is 2026-09-30 -- so every case meant "the
+// day before check-in". Nothing pinned that, so the tests quietly became
+// "two months after check-out" as the calendar moved, and the 2026-12-03
+// cleaning-fee change is what exposed it: a checked-in cancellation with no
+// deposit refunds nothing, so manualRefundRequired flipped to "no" and the
+// assertions failed for a reason that had nothing to do with notifications.
+//
+// Pinned with asOf, which handleCancel already supports for exactly this --
+// pricing a cancellation at the moment it actually happened. The file now tests
+// what it was written to test, on any day it is run.
+const PINNED_NOW = "2026-09-29T18:00:00.000Z";
+
 const cancel = async (snapshot = paidSnapshot(), body = {}) => {
   notified = [];
   await kv.put(BOOKING, JSON.stringify(snapshot));
   const res = await handleCancel({
     method: "POST", url: "https://w.dev/cancel",
-    json: async () => ({ bookingId: BOOKING, locationId: LOC, reason: "guest cancelled", ...body }),
+    json: async () => ({ bookingId: BOOKING, locationId: LOC, reason: "guest cancelled",
+      asOf: PINNED_NOW, ...body }),
     headers: hdr("admin123"),
   }, env);
   return { status: res.status, body: await res.json(), sent: notified[0] };

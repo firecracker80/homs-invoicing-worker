@@ -84,12 +84,25 @@ const post = async (path, body, snapshot) => {
   await kv.put(BOOKING, JSON.stringify(snapshot));
   const res = await worker.fetch({
     method: "POST", url: `https://w.dev${path}`,
-    json: async () => ({ bookingId: BOOKING, ...body }),
+    json: async () => ({ bookingId: BOOKING, asOf: PINNED_NOW, ...body }),
     headers: hdr("admin123"),
   }, env);
   return { status: res.status, body: await res.json() };
 };
 const merged = () => Object.assign({}, ...txUpdates);
+
+// The clock these cases were written against. Case 3 says "cancelled five days
+// out" with a check-in of 2026-12-01, so it was written on about 2026-11-26 --
+// and nothing pinned it, so once the calendar passed 2026-12-01 that case
+// silently became a mid-stay cancellation charged at 100% with nothing owed.
+// The 2026-12-03 cleaning-fee change is what surfaced it, but the drift was
+// already there and would have made the case meaningless either way.
+//
+// Pinned with asOf, which handleCancel supports precisely so a cancellation is
+// priced at the moment it happened. Chosen so every other case keeps the
+// relationship it was written with: 2026-12-01 is five days ahead, and the
+// 2026-10-05 and 2026-11-01 check-ins stay in the past as those cases intend.
+const PINNED_NOW = "2026-11-26T18:00:00.000Z";
 
 // ---- 1. a cancellation says it was cancelled ------------------------
 {

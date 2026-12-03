@@ -199,13 +199,28 @@ is("moderate exactly at check-in charges the tier", charge("Moderate", 0).amount
 is("moderate a minute after check-in is checked in", charge("Moderate", -60000).tier, "already_checked_in");
 is("moderate a minute after check-in charges in full", charge("Moderate", -60000).amount, 1000);
 
-// And the grace lead, which has the same shape. "exactly 7d out" above covers
-// Strict; this covers the minute inside it, where the lead is NOT met.
+// And the grace lead, which has the same shape. Measured AT CONFIRMATION since
+// 2026-12-03 (Yari), matching Airbnb: "as long as the booking was confirmed at
+// least 7 days before check-in". So the lead is a property of the BOOKING, and
+// cancelling later never erodes it.
 is("grace at exactly the 7d lead applies",
   charge("Strict", 168 * HOUR, { bookedAt: new Date(CHECK_IN_MS - 168 * HOUR - HOUR).toISOString() }).tier,
   "grace_period");
-is("grace a minute inside the 7d lead does not apply",
+
+// Confirmed 169h out, cancelled with only 167.98h left. This case previously
+// expected under_168h, because the lead was read off the clock at
+// CANCELLATION -- which denied grace to a guest Airbnb grants it to, in the
+// window between 7 and 8 days of lead. Re-expressed, not re-baselined: the
+// behaviour change is the fix.
+is("cancelling later does not erode a lead that was met at booking",
   charge("Strict", 168 * HOUR - 60000, { bookedAt: new Date(CHECK_IN_MS - 168 * HOUR - HOUR).toISOString() }).tier,
+  "grace_period");
+
+// The lead check still has to BITE, or it is not a check. Confirmed a minute
+// INSIDE 7 days, cancelled 8 hours later: well within the 24h half, so the
+// only thing that can refuse it is the lead -- and it must.
+is("a lead a minute short at booking is refused, however fast they cancel",
+  charge("Strict", 160 * HOUR, { bookedAt: new Date(CHECK_IN_MS - 168 * HOUR + 60000).toISOString() }).tier,
   "under_168h");
 
 // The other edge of the same window: how long AFTER booking the guest still

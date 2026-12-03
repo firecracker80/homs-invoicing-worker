@@ -26,7 +26,7 @@ import { voidInvoice } from "./ghl-invoice.js";
 import { earnedAddOns } from "./ledger.js";
 import { writeAndSyncRows, recordGhlSync } from "./ledger.js";
 import { updateObjectRecord } from "./ghl.js";
-import { isLegacyPolicy, nativeCancellationPolicy } from "./policy.js";
+import { isLegacyPolicy, nativeCancellationPolicy, bandFor } from "./policy.js";
 
 const round2 = n => Math.round(n * 100) / 100;
 const json = (data, status = 200) =>
@@ -71,7 +71,21 @@ export const MANUAL_SUFFIX = " — refund to be issued manually";
 // stay: { nights, nightlyRate, rentBasis, bookedAtMs }. rentBasis is what the
 // charge is taken from -- the whole rent on /cancel, only the dropped nights
 // on a shortened stay.
-function pctForTier(tier, stay) {
+// How many nights of the stay the guest has already had, at the moment they
+// cancelled. Zero before check-in.
+//
+// Counts the night IN PROGRESS, so two hours after check-in is one night, not
+// zero. They are occupying it, it cannot be resold, and "each night they stay"
+// is how every policy in this file words it. Capped at the stay, so a
+// cancellation recorded late can never charge for more nights than were sold.
+function elapsedNights(hoursUntil, totalNights) {
+  if (!(hoursUntil < 0)) return 0;
+  const total = Number(totalNights);
+  const spent = Math.ceil(-hoursUntil / 24);
+  return Number.isFinite(total) && total > 0 ? Math.min(spent, total) : spent;
+}
+
+function pctForTier(tier, stay, hoursUntil = 0) {
   if (typeof tier.chargePct === "number") return tier.chargePct;
   const nightlyRate = Number(stay?.nightlyRate);
   const basis = Number(stay?.rentBasis);
@@ -82,23 +96,97 @@ function pctForTier(tier, stay) {
     console.error("Nights-based cancellation tier with no usable stay; treating as full refund");
     return 0;
   }
-  const kept = Math.min(tier.nights * nightlyRate, basis);
+  // A fixed count ("keep 1 night"), or the nights already spent, or both --
+  // "spent + 30" is the mid-term notice period: pay through the notice from
+  // the day it was given.
+  const nights = tier.spent
+    ? elapsedNights(hoursUntil, stay?.nights) + (Number(tier.plusNights) || 0)
+    : (Number(tier.nights) || 0);
+  const kept = Math.min(nights * nightlyRate, basis);
   const remainder = basis - kept;
   return Math.min(round2(kept + remainder * (tier.remainderPct || 0)) / basis, 1);
 }
 
-// Airbnb's grace period: cancel within N hours of BOOKING and the guest is made
-// whole, as long as check-in is still far enough off. It outranks every tier,
-// which is the point -- it exists for the booking made by mistake.
-function withinGrace(policy, stay, nowMs, hoursUntil) {
+// The grace period: cancel within N hours of BOOKING and the guest is made
+// whole, as long as check-in was still far enough off WHEN THEY BOOKED. It
+// outranks every tier, which is the point -- it exists for the booking made by
+// mistake.
+//
+// BOTH halves are measured from the moment of confirmation (Yari, 2026-12-03),
+// which is how Airbnb states it: "up to 24 hours after confirmation, as long as
+// the booking was confirmed at least 7 days before check-in".
+//
+// Until 2026-12-03 the second half was measured from the CANCELLATION moment,
+// and the difference is not hypothetical: a booking confirmed 7 days and 1 hour
+// before check-in, cancelled two hours later, is inside Airbnb's grace and was
+// outside ours -- because by then only 6 days 23 hours remained. It failed
+// against the guest, in a window nobody would think to test (bookings confirmed
+// between 7 and 8 days out), and it was wrong for the whole life of the rule.
+function withinGrace(policy, stay, nowMs, anchorMs) {
   const g = policy.grace;
   if (!g) return false;
   const bookedAt = Number(stay?.bookedAtMs);
+  // No confirmation time means the rule cannot be evaluated at all. Denied
+  // rather than assumed: granting a full refund on a missing timestamp would
+  // make every un-timestamped booking free to cancel.
   if (!Number.isFinite(bookedAt)) return false;
   const sinceBooking = (nowMs - bookedAt) / 3600000;
+  // The lead time the GUEST had when they confirmed, not what is left now.
+  const leadHoursAtBooking = (anchorMs - bookedAt) / 3600000;
   return sinceBooking >= 0
     && sinceBooking <= g.withinHoursOfBooking
-    && hoursUntil >= g.minHoursBeforeCheckIn;
+    && leadHoursAtBooking >= g.minHoursBeforeCheckIn;
+}
+
+// A stay long enough to fall in a mid-term or long-term band is priced by that
+// band instead of the short-stay tiers (bands approved by Yari 2026-12-03).
+//
+// The thresholds live in the client's own policy sentence, never here: 28 and 90
+// are what she approved, but an account is free to state different ones and no
+// number in this file decides it. An account with no bands configured never
+// reaches this function at all, so nothing changes for a short-stay account.
+function bandTier(band, policy, stay, nowMs, hoursUntil, anchorMs) {
+  const at = round2(hoursUntil);
+  // The grace period is deliberately kept across every band. A month-long
+  // booking made by mistake is at least as worth undoing as a weekend, and a
+  // band that dropped it would silently remove a protection those stays have
+  // today. ASSUMPTION, flagged for Yari: she specified the bands, not whether
+  // grace survives into them. A band can override it with its own grace line.
+  if (withinGrace(policy, stay, nowMs, anchorMs)) return { tier: "grace_period", chargePct: 0, hoursUntil: at };
+
+  // Long term: a penalty percentage, and ONE formula either side of check-in.
+  // Kept = the nights already spent, plus the penalty share of the rent not yet
+  // used. Before check-in the nights spent are zero, so it collapses to
+  // "penalty% of the whole rent" without needing a second rule -- which is what
+  // Yari means by the same formula before and after.
+  //
+  // The percentage is set by each client and has NO default here. A band with
+  // no penalty configured is a band that cannot price anything, so it falls
+  // through to the short-stay tiers rather than inventing a rate.
+  if (band.penalty) {
+    return { tier: `${band.kind}_penalty`, chargePct: pctForTier(band.penalty, stay, hoursUntil), hoursUntil: at };
+  }
+
+  if (hoursUntil < 0) {
+    // Mid-term, already checked in: the guest gives notice and pays through it.
+    // Kept = nights spent + the notice nights, capped at the stay.
+    if (band.noticeNights != null) {
+      const notice = { spent: true, plusNights: band.noticeNights, remainderPct: 0 };
+      return { tier: `${band.kind}_notice`, chargePct: pctForTier(notice, stay, hoursUntil), hoursUntil: at };
+    }
+    // No notice rule configured: the band's own checked-in share if it states
+    // one, else the policy's. Never a guess.
+    const share = band.checkedInChargePct != null ? band.checkedInChargePct : policy.checkedInChargePct;
+    return { tier: "already_checked_in", chargePct: share, hoursUntil: at };
+  }
+
+  // Before check-in: the band's own notice windows. Mid-term's "30d 30n" keeps
+  // 30 nights inside 30 days, capped at the stay by pctForTier, which is
+  // Yari's "pays the first 30 nights, or all of them if fewer".
+  const hit = band.tiers.find((t) => hoursUntil < t.underHours);
+  return hit
+    ? { tier: `${band.kind}_under_${hit.underHours}h`, chargePct: pctForTier(hit, stay, hoursUntil), hoursUntil: at }
+    : { tier: "full_refund", chargePct: 0, hoursUntil: at };
 }
 
 export function cancellationTier(checkInDateStr, nowMs, tenant, override, stay) {
@@ -118,11 +206,18 @@ export function cancellationTier(checkInDateStr, nowMs, tenant, override, stay) 
   // Default tenants: their own policy, guest-friendly unless they set tiers.
   if (!isLegacyPolicy(tenant)) {
     const policy = nativeCancellationPolicy(tenant);
-    if (withinGrace(policy, stay, nowMs, hoursUntil)) return { tier: "grace_period", chargePct: 0, hoursUntil: round2(hoursUntil) };
+    // Priced by stay length first, when the account states bands for it. A
+    // band with no usable rule (no penalty, no tiers, no notice) falls through
+    // to the short-stay tiers rather than pricing at zero.
+    const band = bandFor(policy, stay?.nights);
+    if (band && (band.penalty || band.tiers.length || band.noticeNights != null)) {
+      return bandTier(band, policy, stay, nowMs, hoursUntil, anchor);
+    }
+    if (withinGrace(policy, stay, nowMs, anchor)) return { tier: "grace_period", chargePct: 0, hoursUntil: round2(hoursUntil) };
     if (hoursUntil < 0) return { tier: "already_checked_in", chargePct: policy.checkedInChargePct, hoursUntil: round2(hoursUntil) };
     const hit = policy.tiers.find(t => hoursUntil < t.underHours);
     return hit
-      ? { tier: `under_${hit.underHours}h`, chargePct: pctForTier(hit, stay), hoursUntil: round2(hoursUntil) }
+      ? { tier: `under_${hit.underHours}h`, chargePct: pctForTier(hit, stay, hoursUntil), hoursUntil: round2(hoursUntil) }
       : { tier: "full_refund", chargePct: 0, hoursUntil: round2(hoursUntil) };
   }
 
@@ -166,15 +261,44 @@ export function calcCancellation(snapshot, nowMs, tenant, override) {
   const ownerCharge = round2(charge * ownerPct);
   const managerCharge = round2(charge - ownerCharge);
 
+  // The cleaning fee is refunded in full before check-in and KEPT once the
+  // guest has checked in (Yari, 2026-12-03): the property was occupied, so the
+  // cleaner still has to be paid out of it. Until then it was refunded in every
+  // tier, including after check-in, which handed back the money that pays for
+  // the clean that still has to happen.
+  //
+  // WHOSE it is once kept: it inherits payout.cleaningFeeTo, exactly as the
+  // settlement path does (ledger.js, cancellation.js's own refund rows). No new
+  // default here, because that attribution is the client's own owner/manager
+  // agreement and not something this calculation gets to decide -- usually the
+  // manager, because the manager pays the cleaner.
+  //
+  // Deliberately NOT folded into payoutSplit: that splits the retained RENT by
+  // ownerPct, and the cleaning fee is not rent and does not follow that
+  // percentage. Reported as its own figure so whoever pays it out can see both.
+  // Keyed on the CLOCK, not the tier name. `already_checked_in` is only one of
+  // the tiers that mean the guest has arrived -- a mid-term notice period and a
+  // long-term penalty both happen after check-in under their own tier names, and
+  // testing the string would have quietly refunded the cleaning fee on exactly
+  // the longest stays.
+  const checkedIn = hoursUntil < 0;
+  const cleaningRefund = checkedIn ? 0 : cleaning;
+  const cleaningRetained = round2(cleaning - cleaningRefund);
+  const cleaningRetainedTo = snapshot.payout.cleaningFeeTo === "owner" ? "owner" : "manager";
+
   return {
     tier, chargePct, hoursUntil: round2(hoursUntil),
     charge, rentRefund,
-    cleaningRefund: cleaning,
+    cleaningRefund,
+    cleaningRetained,
+    // Named only when there is something to attribute, so a reader is never
+    // told who gets a fee that nobody is keeping.
+    ...(cleaningRetained > 0 ? { cleaningRetainedTo } : {}),
     depositRefund: deposit,
     feeRetained: fee,
-    rentUnitRefund: round2(rentRefund + cleaning),   // refunded against the RENT capture
-    totalRefund: round2(rentRefund + cleaning + deposit),
-    totalRetained: round2(charge + fee),
+    rentUnitRefund: round2(rentRefund + cleaningRefund),   // refunded against the RENT capture
+    totalRefund: round2(rentRefund + cleaningRefund + deposit),
+    totalRetained: round2(charge + fee + cleaningRetained),
     payoutSplit: { owner: ownerCharge, manager: managerCharge }
   };
 }

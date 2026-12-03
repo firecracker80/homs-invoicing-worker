@@ -48,7 +48,12 @@ export function nativeCancellationPolicy(tenant) {
     })
     .filter(t => Number.isFinite(t.underHours) && t.underHours > 0)
     .sort((a, b) => a.underHours - b.underHours);
-  return { tiers, checkedInChargePct: pct(p.checkedInChargePct), grace: graceOf(p.grace) };
+  const out = { tiers, checkedInChargePct: pct(p.checkedInChargePct), grace: graceOf(p.grace) };
+  // Carried through as stored. parseBandLine normalised them at provisioning
+  // time and there is nothing to re-derive here; re-deriving would be a second
+  // implementation of the same rules, free to disagree with the first.
+  if (p.bands && Object.keys(p.bands).length) out.bands = p.bands;
+  return out;
 }
 
 // A grace window only counts if both halves are real numbers -- a half-written
@@ -117,18 +122,163 @@ export const AIRBNB_POLICIES = {
   strict:   "grace 24h/7d, 7d 100%, 3650d 50%, check-in 100%",
 };
 
+// ---- stay-length bands ------------------------------------------------------
+//
+// Approved by Yari 2026-12-03: under 28 nights is a short stay, 28-89 is
+// mid-term, 90+ is long term. The BANDS are policy; the THRESHOLDS are
+// configuration and must never be literals in this file -- they are read off
+// the client's own policy sentence, which is why the band line carries them.
+//
+// One custom value, one band per LINE. A second custom value would fail
+// blank-and-silent on a cloned account, which is the shape that has cost this
+// system the most (wmanager_notification_email, the four webhook URLs); a
+// malformed line lands in `unparsed`, where somebody can see it. And a single
+// SENTENCE holding three bands is something no human gets right twice, which
+// was the whole argument for keeping it human-writable.
+//
+//   grace 24h/7d, 24h 1n, check-in 100%
+//   midterm 28-89n: 30d 30n, notice 30n
+//   longterm 90n+: spent+20%
+//
+// midterm, in Yari's words: 30+ days before check-in is a full refund; under 30
+// days the guest pays the first 30 nights (or all of them, if the stay is
+// shorter) and the rest is refunded; after check-in they give 30 days' notice
+// and pay through the notice period, with the unused remainder refunded.
+//
+//   30d 30n     under 30 days' notice, keep 30 nights (capped at the stay)
+//   notice 30n  once checked in, keep the nights spent plus 30 more
+//
+// longterm is a PENALTY PERCENTAGE, not a tier ladder, and the percentage is
+// set by each client with no default in code (Yari, 2026-12-03). Kept = the
+// nights already spent, plus the penalty share of the rent not yet used. The
+// same formula either side of check-in, because before check-in the nights
+// spent are zero and it collapses to "penalty% of the whole rent" on its own.
+//
+//   spent+20%   keep the nights spent, plus 20% of what is left
+const BAND_LINE = /^\s*(midterm|longterm)\s+(\d+)\s*(?:-\s*(\d+)\s*)?n\s*(\+)?\s*:\s*(.+)$/i;
+
+function parseBandLine(line) {
+  const m = line.match(BAND_LINE);
+  if (!m) return null;
+  const [, kind, minRaw, maxRaw, plus, rest] = m;
+  const band = {
+    minNights: Number(minRaw),
+    // A closed range needs its top; "90n+" is open-ended and carries none.
+    maxNights: maxRaw ? Number(maxRaw) : (plus ? null : Number(minRaw)),
+    tiers: [],
+    noticeNights: null,
+    penalty: null,
+    checkedInChargePct: null,
+    unparsed: [],
+  };
+
+  for (const part of rest.split(/[,;]+/).map((x) => x.trim()).filter(Boolean)) {
+    // "spent+20%" -- the long-term penalty. Checked first because it carries a
+    // share and would otherwise be read as a bare percentage.
+    const spent = part.match(/^spent\s*\+\s*(\d+(?:\.\d+)?)\s*%$/i);
+    if (spent) { band.penalty = { spent: true, remainderPct: pct(spent[1]) }; continue; }
+
+    // "notice 30n" -- the nights paid through once the guest has checked in.
+    const notice = part.match(/^notice\s+(\d+)\s*(?:n|nights?|noches?)$/i);
+    if (notice) { band.noticeNights = Number(notice[1]); continue; }
+
+    const share = part.match(/(\d+(?:\.\d+)?)\s*%/);
+    const nights = part.match(/(\d+)\s*(?:n|nights?|noches?)\b/i);
+    const window = part.match(/(\d+(?:\.\d+)?)\s*(h|hr|hrs|hora|horas|hour|hours|d|dia|dias|día|días|day|days)\b/i);
+
+    if (share && /check.?in|llegada|entrada/i.test(part) && !window) {
+      band.checkedInChargePct = pct(share[1]);
+    } else if (nights && window) {
+      band.tiers.push({
+        underHours: hoursOf(window[1], window[2]),
+        nights: Number(nights[1]),
+        remainderPct: share ? pct(share[1]) : 0,
+      });
+    } else if (share && window) {
+      band.tiers.push({ underHours: hoursOf(window[1], window[2]), chargePct: pct(share[1]) });
+    } else {
+      band.unparsed.push(part);
+    }
+  }
+  band.tiers.sort((a, b) => a.underHours - b.underHours);
+  return { kind: kind.toLowerCase(), band };
+}
+
+// Which band a stay of this many nights falls in, or null for a short stay.
+//
+// Longest band first: a 120-night stay matches longterm, and must not be caught
+// by a midterm band somebody wrote with a careless upper bound. Returns null
+// when nothing matches, which is what keeps every account with no bands
+// configured behaving exactly as it does today.
+export function bandFor(policy, nights) {
+  const n = Number(nights);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  for (const kind of ["longterm", "midterm"]) {
+    const b = policy?.bands?.[kind];
+    if (!b) continue;
+    if (n < b.minNights) continue;
+    if (b.maxNights != null && n > b.maxNights) continue;
+    return { kind, ...b };
+  }
+  return null;
+}
+
 const hoursOf = (n, unit) => (/^h/i.test(unit) ? Number(n) : Number(n) * 24);
 
 // The client picks a name in the workbook, not a formula. Spanish names count
 // because the first clients are in the DR. Anything else is read as a written
 // rule, and if that fails it lands in unparsed rather than being guessed at.
-const POLICY_ALIASES = {
+export const POLICY_ALIASES = {
   flexible: "flexible", flexibles: "flexible",
   moderate: "moderate", moderada: "moderate", moderado: "moderate",
   limited: "limited", limitada: "limited", limitado: "limited",
   firm: "firm", firme: "firm",
   strict: "strict", estricta: "strict", estricto: "strict",
+
+  // The names approved 2026-12-03 (see POLICY_LABELS). ADDED, never swapped in:
+  // every workbook already filled in says "Moderate" or "Moderada", and those
+  // rows have to keep resolving to the same sentence or a client's configured
+  // policy silently becomes needs_review.
+  abierta: "flexible", abierto: "flexible", open: "flexible",
+  equilibrada: "moderate", equilibrado: "moderate", balanced: "moderate",
+  compartida: "limited", compartido: "limited", shared: "limited",
+  protegida: "firm", protegido: "firm", protected: "firm",
+  fija: "strict", fijo: "strict", fixed: "strict",
 };
+
+// What a client READS when choosing a policy. Confirmed by Yari 2026-12-03:
+// Spanish hers, English confirmed the same day.
+//
+// Three things these are deliberately not:
+//   - not keys. The keys stay flexible/moderate/limited/firm/strict, because
+//     they are what AIRBNB_POLICIES, CANCELLATION_PRESETS and every stored
+//     sentence are keyed by. Renaming them would orphan existing accounts.
+//   - not stored. A policy is stored as its sentence; the label never persists.
+//   - not guest-facing. A guest sees the refund, not the policy's name.
+//
+// Each locale is its own object, kept pure: never "Mensual plan" or
+// "Monthly plazo". A label that mixes languages reads as a mistake to both.
+export const POLICY_LABELS = {
+  es: {
+    flexible: "Abierta", moderate: "Equilibrada", limited: "Compartida",
+    firm: "Protegida", strict: "Fija",
+    midterm: "Mensual", longterm: "Largo plazo",
+  },
+  en: {
+    flexible: "Open", moderate: "Balanced", limited: "Shared",
+    firm: "Protected", strict: "Fixed",
+    midterm: "Monthly", longterm: "Long stay",
+  },
+};
+
+// `locale` follows the client's platform language, the way every other piece of
+// outgoing copy does. An unknown locale falls back to English rather than
+// returning the raw key, and an unknown key returns null so a caller shows
+// nothing instead of showing "longterm" to a client.
+export function policyLabel(key, locale = "en") {
+  const set = POLICY_LABELS[String(locale).slice(0, 2).toLowerCase()] || POLICY_LABELS.en;
+  return set[key] || null;
+}
 
 export function airbnbPolicyKey(text) {
   // "Moderada (5 días)" and "moderate" are the same answer. Anything in
@@ -144,8 +294,35 @@ export function parseCancellationPolicy(text) {
   const unparsed = [];
   let raw = String(text ?? "").trim();
   if (!raw || /^(none|ninguna|no)$/i.test(raw)) return { tiers, checkedInChargePct, grace, unparsed };
+
+  // Band lines come out BEFORE anything else, and that order is load-bearing.
+  // The short-stay parser splits on commas, so a band left in place has its
+  // clauses scattered across the short-stay tiers -- and it still parses. Left
+  // in, "midterm 28-89n: 30d 30n" was read as a short-stay tier keeping 89
+  // nights under 30 days, which is a wrong refund that raises nothing.
+  const bands = {};
+  const shortStayLines = [];
+  for (const line of raw.split(/\n+/).map((l) => l.trim()).filter(Boolean)) {
+    const parsed = parseBandLine(line);
+    if (!parsed) { shortStayLines.push(line); continue; }
+    // Surfaced on the whole policy rather than buried on the band, so
+    // `unparsed` stays the single place to look for anything unreadable.
+    for (const u of parsed.band.unparsed) unparsed.push(`${parsed.kind}: ${u}`);
+    delete parsed.band.unparsed;
+    bands[parsed.kind] = parsed.band;
+  }
+
+  raw = shortStayLines.join(", ");
+  // Resolved after the bands are removed, so "Moderate" carrying its own band
+  // lines still expands to the Moderate sentence instead of failing to match.
   const named = airbnbPolicyKey(raw);
   if (named) raw = AIRBNB_POLICIES[named];
+
+  // Attached only when there is one. An empty object on every policy would be
+  // a key that is always present and therefore says nothing, and it would
+  // change the shape every existing caller already compares against.
+  const withBands = (out) => (Object.keys(bands).length ? { ...out, bands } : out);
+
   for (const part of raw.split(/[,;\n]+/).map(p => p.trim()).filter(Boolean)) {
     // "grace 24h/7d" -- full refund within 24h of booking, as long as check-in
     // is still 7+ days away. Only ever one, and it beats every tier.
@@ -174,7 +351,7 @@ export function parseCancellationPolicy(text) {
     }
   }
   tiers.sort((a, b) => a.underHours - b.underHours);
-  return { tiers, checkedInChargePct, grace, unparsed };
+  return withBands({ tiers, checkedInChargePct, grace, unparsed });
 }
 
 // The Pet Fee line GHL adds, by name. Clients start in the DR, so Spanish
