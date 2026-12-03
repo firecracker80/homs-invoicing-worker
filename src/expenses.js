@@ -91,9 +91,47 @@ export function ownerNameFor(record, propertyNames, tenant, contactNames = new M
 
   const link = (record?.relations || []).find((r) => r.objectKey === "custom_objects.properties");
   const propertyName = link && propertyNames.get(link.recordId);
-  // Then the hand-kept per-property map, then the account-wide name. An account
-  // with one owner has no map, finds nothing, and keeps the name it already had.
-  return (propertyName && tenant?.propertyOwnerNames?.[propertyName]) || tenant?.ownerName || null;
+  const byProperty = propertyName && tenant?.propertyOwnerNames?.[propertyName];
+  if (byProperty) return byProperty;
+
+  // The account-wide name is a fallback ONLY on an account that has one owner.
+  //
+  // Found 2026-12-03 on a test record with no owner relation: this returned
+  // tenant.ownerName, so the row went to the ledger named "Carlos Mendoza" -- a
+  // REAL owner who had nothing to do with it. On DEMO-HOMS, with one owner, that
+  // is invisible and harmless. On an account with several, an expense that
+  // nobody linked is charged to whichever name provisioning happened to put in
+  // tenant.ownerName, and the owner statement scopes by relation while the row
+  // carries a name that disagrees with it.
+  //
+  // Refusing to name it is the better failure. queryStatement's name clause is
+  // `recipientName ? " AND recipient_name = ?6" : ""`, so an unnamed row is
+  // excluded from every NAMED statement rather than appearing on all of them --
+  // the cost goes unallocated instead of being billed to the wrong person, and
+  // queryOwnerNames still returns it in a null bucket with its count, so it is
+  // visible as unattributed rather than lost. An unallocated cost is a question
+  // somebody asks; a misallocated one is a number they trust.
+  return accountOwnerCount(tenant, propertyOwners) > 1 ? null : (tenant?.ownerName || null);
+}
+
+/**
+ * How many distinct owners this ACCOUNT has, from its configuration rather than
+ * from the record in hand. Used only to decide whether the account-wide name is
+ * a safe fallback.
+ *
+ * Both signals are counted and the larger wins, because either can be the only
+ * one present: `propertyOwners` is built from live property->contact relations,
+ * while `propertyOwnerNames` is the hand-kept map for accounts whose owners are
+ * not contacts. Zero or one means the account-wide name cannot name the wrong
+ * person. Two or more means it can.
+ */
+export function accountOwnerCount(tenant, propertyOwners = new Map()) {
+  const ids = new Set([...propertyOwners.values()].filter(Boolean));
+  const names = new Set(
+    Object.values(tenant?.propertyOwnerNames || {})
+      .map((n) => String(n ?? "").trim())
+      .filter(Boolean));
+  return Math.max(ids.size, names.size);
 }
 
 export function ownerLedgerRowFor(record, recordId, ownerName = null, baseCurrency = "USD") {

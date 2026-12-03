@@ -379,9 +379,17 @@ function fakeLedger(seed = []) {
   assert.strictEqual(ownerNameFor(linked("p1"), names, { ownerName: "Solo Owner" }), "Solo Owner");
 
   // An expense linked to no property, or to one whose name cannot be resolved,
-  // falls back rather than inventing an owner.
-  assert.strictEqual(ownerNameFor({ id: "e", properties: owned }, names, tenant), "Account Owner");
-  assert.strictEqual(ownerNameFor(linked("unknown"), names, tenant), "Account Owner");
+  // gets NO name on a multi-owner account. `tenant` here has two owners, so
+  // "Account Owner" would be a guess at which of them pays -- and the row would
+  // then carry a name that disagrees with the relation the statement scopes by.
+  //
+  // These two cases asserted "Account Owner" until 2026-12-03. That was the
+  // defect, not the contract: the comment said "falls back rather than inventing
+  // an owner" while doing exactly that. Re-expressed, not re-baselined.
+  assert.strictEqual(ownerNameFor({ id: "e", properties: owned }, names, tenant), null,
+    "an expense linked to no property on a two-owner account is unattributed, not the account name");
+  assert.strictEqual(ownerNameFor(linked("unknown"), names, tenant), null,
+    "and so is one whose property cannot be resolved");
   assert.strictEqual(ownerNameFor(linked("p1"), names, {}), null, "and nothing at all is null, not a guess");
 
   // It reaches the ledger row, not just the helper.
@@ -498,8 +506,12 @@ function fakeLedger(seed = []) {
   // account that never links one is unaffected.
   assert.strictEqual(ownerNameFor(viaProperty("p1"), propertyNames, tenant, new Map(), new Map()),
     "Stale Config Name");
+  // p9 is a property nothing can resolve, on an account with several owners.
+  // This asserted "Account Owner" until 2026-12-03 -- the same defect as the
+  // cases above, in the contact-linked chain: the account-wide name named a real
+  // owner for a cost that was never shown to be theirs.
   assert.strictEqual(ownerNameFor(viaProperty("p9"), propertyNames, tenant, contactNames, propertyOwners),
-    "Account Owner");
+    null, "an unresolvable property on a multi-owner account leaves the row unattributed");
   console.log("13) Several owners resolve from their own linked contacts, with the configured names as fallback");
 }
 
@@ -535,8 +547,12 @@ function fakeLedger(seed = []) {
   assert.strictEqual(db.rows.get("x2").recipientName, "Elena Marchetti", "or from name, whichever the contact has");
   assert.deepStrictEqual(asked.sort(), ["c-carlos", "c-elena"], "each referenced contact fetched exactly once");
 
-  // A contact that cannot be read must not cost the row its place on a
-  // statement -- it falls back to the account owner and still posts.
+  // A contact that cannot be read must not cost the row its place in the
+  // ledger. It still posts -- but UNATTRIBUTED, not on the account owner.
+  // Changed 2026-12-03: these fixtures link two owner contacts, so the account
+  // provably has two owners and "Account Owner" would be naming one of them for
+  // a cost that could belong to either. The 404 is exactly when the name is
+  // least known, which is the worst moment to guess at it.
   globalThis.fetch = async (url) => {
     const u = String(url);
     if (/\/contacts\//.test(u)) return { ok: false, status: 404, text: async () => "{}" };
@@ -546,8 +562,10 @@ function fakeLedger(seed = []) {
   await handleExpenseApproved(
     new Request("https://w.dev/ghl-expense-approved", { method: "POST", body: JSON.stringify({ locationId: "L1" }) }),
     { TENANTS: { get: async () => ({ ghlPit: "pit", ownerName: "Account Owner" }) }, LEDGER_DB: db2 });
-  assert.strictEqual(db2.rows.size, 2, "the rows still post");
-  assert.strictEqual(db2.rows.get("x1").recipientName, "Account Owner", "on the account owner");
+  assert.strictEqual(db2.rows.size, 2, "the rows still post -- the cost is never dropped");
+  assert.strictEqual(db2.rows.get("x1").recipientName, null,
+    "unattributed, because the account has two owners and this one could not be read");
+  assert.strictEqual(db2.rows.get("x2").recipientName, null);
   console.log("14) The endpoint resolves each owner's real name, and an unreadable contact still posts");
 }
 
