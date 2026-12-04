@@ -157,6 +157,25 @@ const intakeFor = (overrides = {}) => ({
   assert.ok(codes(intakeFor({
     portfolio: { ...intakeFor().portfolio, disagreements: [{ kind: "needs_review", value: "Other" }] },
   }), {}).includes("policy_needs_review"));
+
+  // An EMPTY Cancellation Policy column, which this loop used to ignore: it
+  // handled needs_review and conflict, and `missing` fell through both. An
+  // account configured that way gets no wcancellation_policy custom value, and
+  // the Worker reads no policy as a 100% refund on every cancellation at any
+  // time. Luminara was in exactly that state on 2026-12-04.
+  assert.ok(codes(intakeFor({
+    portfolio: { ...intakeFor().portfolio,
+      disagreements: [{ kind: "missing", field: "cancellationPolicy", column: "Cancellation Policy" }] },
+  }), {}).includes("policy_missing"),
+    "an empty Cancellation Policy column must refuse the whole configuration");
+
+  // And it stays specific. A missing CURRENCY is advisory like every other
+  // blueprint input -- blocking on all of `missing` would refuse most fresh
+  // accounts, and a guard that refuses everything gets switched off.
+  assert.deepStrictEqual(codes(intakeFor({
+    portfolio: { ...intakeFor().portfolio,
+      disagreements: [{ kind: "missing", field: "currency", column: "Currency" }] },
+  }), {}), [], "a missing currency is reported elsewhere, not a refusal");
   assert.ok(codes(intakeFor({
     portfolio: { ...intakeFor().portfolio, disagreements: [{ kind: "conflict", column: "Currency", used: "USD", rows: [4] }] },
   }), {}).includes("setting_conflict"));

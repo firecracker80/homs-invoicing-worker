@@ -15,19 +15,35 @@ global.Response = class { constructor(b, i = {}) { this.body = b; this.status = 
 const cv = (slug, name, value) => ({ fieldKey: `{{ custom_values.${slug} }}`, name, value });
 
 // Keyed by locationId so each case picks its own GHL state.
+//
+// Every set carries a wcancellation_policy, because provisioning now REFUSES
+// an account that has none (provision.js REQUIRED_FIELDS, added 2026-12-04:
+// with no policy the Worker reads every cancellation as a 100% refund). These
+// sets are about BLANK values shadowing good ones, not about that guard, so
+// they have to be otherwise-valid accounts or every case here 422s before it
+// reaches its own subject. The no-policy shape is covered on purpose in
+// test-provisioning-required-fields.mjs.
+const POLICY = cv("wcancellation_policy", "WCancellation Policy", "moderate");
+
 const SETS = {
   "blanks-shadow-values": [
+    POLICY,
     cv("wbrand_name", "WBrand Name", "Luminara"),
     cv("wproperty_owner", "WProperty Owner", ""),
     cv("wmanager", "WManager", ""),
   ],
   "blanks-shadow-nothing": [
+    POLICY,
     cv("wbrand_name", "WBrand Name", "Luminara"),
     cv("wproperty_owner", "WProperty Owner", ""),
   ],
-  "whitespace-only": [cv("wmanager", "WManager", "   ")],
+  "whitespace-only": [POLICY, cv("wmanager", "WManager", "   ")],
+  // Deliberately NOT given POLICY: a blank policy is the subject here, and a
+  // blank value is PRESENT, so it clears the guard on its own. That is the
+  // distinction the guard turns on, and this case is what proves it.
   "cleared-policy": [cv("wcancellation_policy", "WCancellation Policy", "")],
   "populated": [
+    POLICY,
     cv("wbrand_name", "WBrand Name", "Luminara"),
     cv("wproperty_owner", "WProperty Owner", "Yajahira Velazquez"),
     cv("wmanager", "WManager", "Maguisthel Fabian"),

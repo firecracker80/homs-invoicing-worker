@@ -166,7 +166,41 @@ async function fetchCustomValues(locationId, ghlPit) {
   return data.customValues || [];
 }
 
-function buildTenantFromCustomValues(customValues, ghlPit, paypalSecretName) {
+// Custom values whose ABSENCE is a defect rather than a default.
+//
+// Not the same thing as blank. A blank wcancellation_policy is a real
+// instruction -- refund everything, always -- and FIELD_MAP marks it
+// blankIsMeaningful for that reason. An ABSENT one means nobody ever set the
+// account's terms, and the Worker cannot tell the difference between "no
+// terms" and "no restrictions": with no policy it returns empty tiers and a 0%
+// checked-in charge, so every cancellation is a full refund at any time, after
+// check-in included, with nothing logged.
+//
+// Found on Luminara 2026-12-04 (retired, so no money was lost): the full W*
+// set -- webhook secret, PayPal, report tokens, cleaning fee -- and no
+// wcancellation_policy at all. Nothing in provisioning noticed, because an
+// absent custom value never enters the loop below.
+//
+// The client states their cancellation policy in the onboarding workbook
+// (ACCOUNT_COLUMNS.cancellationPolicy), and the intake already raises a
+// `missing` disagreement when that column is empty. So by the time an account
+// is being provisioned the answer EXISTS -- an absent custom value means it
+// was lost between the workbook and GHL, which is a pipeline failure worth
+// stopping for, not a client who declined to answer.
+//
+// One entry on purpose. Most W* values are legitimately optional (not every
+// client has experiences or add-ons), and a required list that over-reaches
+// would block real provisioning. This one earns its place by being wrong
+// SILENTLY and in money. Add to it only on the same evidence.
+const REQUIRED_FIELDS = new Map([
+  ["wcancellation_policy",
+   "the account has no cancellation terms, so every cancellation would be a 100% refund at any time -- " +
+   "after check-in included -- with nothing logged. Set it to one of: " +
+   "flexible, moderate, limited, firm, strict (the name is expanded by the Worker), " +
+   "or to the client's own policy sentence. It comes from the Cancellation Policy column of the onboarding workbook."],
+]);
+
+export function buildTenantFromCustomValues(customValues, ghlPit, paypalSecretName) {
   const tenant = { ghlPit, bookingWorkerEnabled: true };
   if (paypalSecretName) tenant.paypalSecretName = paypalSecretName;
   const mapped = [];
@@ -174,6 +208,14 @@ function buildTenantFromCustomValues(customValues, ghlPit, paypalSecretName) {
   const skippedSensitive = [];
   const policyProblems = [];
   const blank = [];
+
+  // Which required fields the account actually HAS. A key present but blank
+  // counts as present: blank is an instruction, and silently re-reading it as
+  // "missing" would overwrite a policy the account has deliberately cleared.
+  const presentKeys = new Set(customValues.map((cv) => slugOf(cv)));
+  const missingRequired = [...REQUIRED_FIELDS]
+    .filter(([key]) => !presentKeys.has(key))
+    .map(([key, consequence]) => ({ fieldKey: key, consequence }));
 
   for (const cv of customValues) {
     const key = slugOf(cv);
@@ -204,7 +246,7 @@ function buildTenantFromCustomValues(customValues, ghlPit, paypalSecretName) {
   // since guessing a payment processor wrong would misroute live payments.
   if (tenant.paypalClientId && tenant.paypalSecretName) tenant.gateway = "paypal";
 
-  return { tenant, mapped, unmapped, skippedSensitive, policyProblems, blank };
+  return { tenant, mapped, unmapped, skippedSensitive, policyProblems, blank, missingRequired };
 }
 
 export async function handleProvisionTenant(request, env) {
@@ -214,6 +256,11 @@ export async function handleProvisionTenant(request, env) {
   const locationId = url.searchParams.get("locationId");
   const ghlPit = url.searchParams.get("ghlPit");
   const force = url.searchParams.get("force") === "true";
+  // Deliberately NOT covered by &force. force answers "a tenant already
+  // exists, merge into it"; this answers "this account has no cancellation
+  // terms, provision it anyway". Sharing one flag would let a routine re-run
+  // of an existing account silently carry a missing policy past the guard.
+  const allowMissingRequired = url.searchParams.get("allowMissingRequired") === "true";
   const paypalSecretName = url.searchParams.get("paypalSecretName") || null;
   // send-invoice requires a userId. A Rental Booking trigger has no user in
   // context so the {{user.id}} merge tag resolves to nothing every time, and
@@ -236,12 +283,16 @@ export async function handleProvisionTenant(request, env) {
     return json({ error: err.message }, err.status || 502);
   }
 
-  const { tenant: provisioned, mapped, unmapped, skippedSensitive, policyProblems, blank } = buildTenantFromCustomValues(customValues, ghlPit, paypalSecretName);
+  const { tenant: provisioned, mapped, unmapped, skippedSensitive, policyProblems, blank, missingRequired } = buildTenantFromCustomValues(customValues, ghlPit, paypalSecretName);
   if (invoiceSenderUserId) provisioned.invoiceSenderUserId = invoiceSenderUserId;
 
   // Names a secret that isn't set on this Worker -> payments would fail at
   // auth time. Surface it now rather than at the first guest checkout.
   const warnings = [...policyProblems];
+  // Named in warnings as well as in its own field, so a dry run reads as a
+  // problem rather than as a quiet omission -- and so an overridden write
+  // still says what was overridden.
+  for (const m of missingRequired) warnings.push(`REQUIRED custom value ${m.fieldKey} is ABSENT: ${m.consequence}`);
   if (paypalSecretName && !env[paypalSecretName]) {
     warnings.push(`paypalSecretName "${paypalSecretName}" is not set as a Worker secret on this environment -- run: wrangler secret put ${paypalSecretName}`);
   }
@@ -272,6 +323,18 @@ export async function handleProvisionTenant(request, env) {
       "for {{user.id}} to resolve -- so every guest invoice will fail to send until this is set. " +
       "Pass &invoiceSenderUserId=<a GHL user id in this location>."
     );
+  }
+
+  // The guard. A dry run always reports missingRequired and never blocks --
+  // it exists to be looked at before writing.
+  if (isWrite && missingRequired.length && !allowMissingRequired) {
+    return json({
+      error: `Refusing to provision ${locationId}: ${missingRequired.length} required custom value(s) are absent from the GHL account.`,
+      missingRequired,
+      howToFix: "Create the custom value in GHL (Settings > Custom Values) and re-run. " +
+        "If the account genuinely has to go live without it, pass &allowMissingRequired=true -- " +
+        "deliberately separate from &force, so merging an existing tenant cannot wave this through.",
+    }, 422);
   }
 
   if (isWrite && existing && !force) {
@@ -312,9 +375,9 @@ export async function handleProvisionTenant(request, env) {
   const finalTenant = existing ? { ...existing, ...provisioned } : provisioned;
 
   if (!isWrite) {
-    return json({ dryRun: true, locationId, wouldWrite: finalTenant, mappedFromCustomValues: mapped, unmappedCustomValues: unmapped, blankCustomValues: blank, skippedSensitive, warnings, ...(feeDerived ? { processingFeeDerived: feeDerived } : {}), ...(strategyDerived ? { invoiceStrategyDerived: strategyDerived } : {}), tenantAlreadyExists: Boolean(existing) });
+    return json({ dryRun: true, locationId, wouldWrite: finalTenant, mappedFromCustomValues: mapped, unmappedCustomValues: unmapped, blankCustomValues: blank, skippedSensitive, warnings, ...(missingRequired.length ? { missingRequired } : {}), ...(feeDerived ? { processingFeeDerived: feeDerived } : {}), ...(strategyDerived ? { invoiceStrategyDerived: strategyDerived } : {}), tenantAlreadyExists: Boolean(existing) });
   }
 
   await env.TENANTS.put(locationId, JSON.stringify(finalTenant));
-  return json({ dryRun: false, locationId, written: finalTenant, mappedFromCustomValues: mapped, unmappedCustomValues: unmapped, blankCustomValues: blank, skippedSensitive, warnings, ...(feeDerived ? { processingFeeDerived: feeDerived } : {}), ...(strategyDerived ? { invoiceStrategyDerived: strategyDerived } : {}), mergedWithExisting: Boolean(existing) });
+  return json({ dryRun: false, locationId, written: finalTenant, mappedFromCustomValues: mapped, unmappedCustomValues: unmapped, blankCustomValues: blank, skippedSensitive, warnings, ...(missingRequired.length ? { missingRequired } : {}), ...(feeDerived ? { processingFeeDerived: feeDerived } : {}), ...(strategyDerived ? { invoiceStrategyDerived: strategyDerived } : {}), mergedWithExisting: Boolean(existing) });
 }

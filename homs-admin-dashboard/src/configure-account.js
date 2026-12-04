@@ -214,6 +214,29 @@ export function blockersFor(intake, { brandName, accountBrand, rows }) {
       blockers.push({ code: "policy_needs_review", detail: `Cancellation policy "${d.value}" is not one of the presets and has to be set by hand.` });
     } else if (d.kind === "conflict") {
       blockers.push({ code: "setting_conflict", detail: `${d.column} is not the same on every row (using ${d.used}, rows ${d.rows?.join(", ")} differ).` });
+    } else if (d.kind === "missing" && d.field === "cancellationPolicy") {
+      // An EMPTY column, which this loop used to fall straight through.
+      //
+      // `missing` is advisory for most settings and has to stay that way --
+      // plenty of blueprint inputs are legitimately absent on a fresh account.
+      // The cancellation policy is not one of them. settingsFrom's `take()`
+      // skips a blank, so an empty column means no wcancellation_policy custom
+      // value is ever written; and with no policy the Worker returns empty
+      // tiers and a 0% checked-in charge, so every cancellation becomes a 100%
+      // refund at any time, after check-in included, with nothing logged.
+      //
+      // The client answers this in the onboarding workbook alongside the
+      // properties, add-ons, fees, services and experiences. So an empty column
+      // is not a client who declined -- it is an answer that went missing, and
+      // configuring the account anyway bakes in free cancellations. Found as a
+      // live state on Luminara 2026-12-04 (retired, so nothing was lost).
+      blockers.push({
+        code: "policy_missing",
+        detail: "The Cancellation Policy column is empty on every selected row. " +
+          "An account configured without it has NO cancellation terms, which the Worker reads as " +
+          "a 100% refund on every cancellation at any time. Fill the column in the workbook " +
+          "(flexible, moderate, limited, firm or strict, or the client's own policy sentence) and re-run.",
+      });
     }
   }
 
