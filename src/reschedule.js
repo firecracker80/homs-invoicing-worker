@@ -12,7 +12,7 @@ import { calcSecurityDeposit, round2 } from "./deposit-engine.js";
 import { depositConfigFor, processingFeePctFor } from "./policy.js";
 import { writeAndSyncRows, bookingTotalOf, earnedAddOns } from "./ledger.js";
 import { updateObjectRecord } from "./ghl.js";
-import { adminAuthorized, notifyAndRecord, cancellationTier, MANUAL_REFUND_REF, MANUAL_SUFFIX } from "./cancellation.js";
+import { adminAuthorized, notifyAndRecord, cancellationTier, bandNightsFromSnapshot, MANUAL_REFUND_REF, MANUAL_SUFFIX } from "./cancellation.js";
 import { paymentConfirmedPayload } from "./payment.js";
 import { updateGhlBookingDates } from "./ghl-calendar.js";
 import { updateInvoiceForReschedule, workerBillsDeposit } from "./ghl-invoice.js";
@@ -529,7 +529,7 @@ export async function handleReschedule(request, env) {
       // The band is chosen by how long the BOOKING is, not by how much of it is
       // being dropped -- shortening a 100-night stay does not turn it into a
       // 40-night one. `nights` above stays the pricing basis.
-      stayNights: snapshot.stay?.nights,
+      stayNights: bandNightsFromSnapshot(snapshot),
       // How many nights the guest is KEEPING. The dropped nights are the tail
       // of the stay, so a notice period or penalty that charges for nights
       // already used must not charge them against that tail as well.

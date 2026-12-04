@@ -123,12 +123,29 @@ export function yesNo(v) {
 // one-night stay it is 100%. That is why the format had to grow -- writing
 // Flexible as "keep 100% inside 24h" would take seven times too much from a
 // week-long booking.
+// The long-stay bands, carried by all five presets. Yari 2026-12-04: without
+// them a preset account priced a 200-night stay exactly like a 3-night one,
+// so none of the band work was reachable by any account.
+//
+// Same thresholds and rules approved 2026-12-03. They are DATA in a stored
+// sentence, not literals in the pricing logic -- bandFor() still reads them
+// off the parsed policy, and an account with its own sentence overrides them.
+//
+// Single-line on purpose. The sentence is written into the GHL custom value
+// wcancellation_policy, which is a single-line field, so the bands are
+// separated by a pipe rather than a newline.
+//
+// All five share ONE long-stay rule, so the named policy differentiates SHORT
+// stays only. A client wanting a different notice period or penalty gets their
+// own sentence.
+const LONG_STAY_BANDS = "midterm 28-89n: 30d 30n, notice 30n | longterm 90n+: spent+20%";
+
 export const AIRBNB_POLICIES = {
-  flexible: "grace 24h/7d, 24h 1n, check-in 100%",
-  moderate: "grace 24h/7d, 5d 1n+50%, check-in 100%",
-  limited:  "grace 24h/7d, 7d 100%, 14d 50%, check-in 100%",
-  firm:     "grace 24h/7d, 7d 100%, 30d 50%, check-in 100%",
-  strict:   "grace 24h/7d, 7d 100%, 3650d 50%, check-in 100%",
+  flexible: "grace 24h/7d, 24h 1n, check-in 100% | " + LONG_STAY_BANDS,
+  moderate: "grace 24h/7d, 5d 1n+50%, check-in 100% | " + LONG_STAY_BANDS,
+  limited:  "grace 24h/7d, 7d 100%, 14d 50%, check-in 100% | " + LONG_STAY_BANDS,
+  firm:     "grace 24h/7d, 7d 100%, 30d 50%, check-in 100% | " + LONG_STAY_BANDS,
+  strict:   "grace 24h/7d, 7d 100%, 3650d 50%, check-in 100% | " + LONG_STAY_BANDS,
 };
 
 // ---- stay-length bands ------------------------------------------------------
@@ -312,22 +329,52 @@ export function parseCancellationPolicy(text) {
   // in, "midterm 28-89n: 30d 30n" was read as a short-stay tier keeping 89
   // nights under 30 days, which is a wrong refund that raises nothing.
   const bands = {};
-  const shortStayLines = [];
-  for (const line of raw.split(/\n+/).map((l) => l.trim()).filter(Boolean)) {
-    const parsed = parseBandLine(line);
-    if (!parsed) { shortStayLines.push(line); continue; }
-    // Surfaced on the whole policy rather than buried on the band, so
-    // `unparsed` stays the single place to look for anything unreadable.
-    for (const u of parsed.band.unparsed) unparsed.push(`${parsed.kind}: ${u}`);
-    delete parsed.band.unparsed;
-    bands[parsed.kind] = parsed.band;
-  }
 
-  raw = shortStayLines.join(", ");
+  // Pulling the band lines out of a sentence, used TWICE: once on what the
+  // account stored, and again on the preset sentence a policy NAME expands to.
+  // Returns whatever was not a band line.
+  //
+  // A newline OR a pipe separates lines. The pipe is not decoration: an
+  // account's policy lives in the GHL custom value wcancellation_policy, a
+  // single-line field in the GHL UI, so a sentence that NEEDS a newline to
+  // carry a band could not be stored there at all. Newlines keep working, for
+  // sentences written in a file or pasted into this repo's tests.
+  //
+  // `keep` is why this is a function and not a loop written out twice. The
+  // account's OWN band lines are read first and must win: a client who writes
+  // "Moderate | midterm 28-89n: 15d 10n" gets their mid-term rule and the
+  // preset's long-term one, not the preset's version of both.
+  const takeBandLines = (text) => {
+    const rest = [];
+    for (const line of String(text ?? "").split(/[\n|]+/).map((l) => l.trim()).filter(Boolean)) {
+      const parsed = parseBandLine(line);
+      if (!parsed) { rest.push(line); continue; }
+      if (bands[parsed.kind]) continue;          // already stated; first one wins
+      // Surfaced on the whole policy rather than buried on the band, so
+      // `unparsed` stays the single place to look for anything unreadable.
+      for (const u of parsed.band.unparsed) unparsed.push(`${parsed.kind}: ${u}`);
+      delete parsed.band.unparsed;
+      bands[parsed.kind] = parsed.band;
+    }
+    return rest.join(", ");
+  };
+
+  // Band lines come out BEFORE anything else, and that order is load-bearing.
+  // The short-stay parser splits on commas, so a band left in place has its
+  // clauses scattered across the short-stay tiers -- and it still parses. Left
+  // in, "midterm 28-89n: 30d 30n" was read as a short-stay tier keeping 89
+  // nights under 30 days, which is a wrong refund that raises nothing.
+  raw = takeBandLines(raw);
+
   // Resolved after the bands are removed, so "Moderate" carrying its own band
   // lines still expands to the Moderate sentence instead of failing to match.
   const named = airbnbPolicyKey(raw);
-  if (named) raw = AIRBNB_POLICIES[named];
+  // The preset sentences carry band lines of their own (AIRBNB_POLICIES), and
+  // they are inside the expansion, so they have to be taken out here too --
+  // the first pass only ever saw the NAME. Missing this read every preset's
+  // bands as short-stay tiers: a 28-89 line became "keep 89 nights inside 30
+  // days", and the account silently had no long-stay rules at all.
+  if (named) raw = takeBandLines(AIRBNB_POLICIES[named]);
 
   // Attached only when there is one. An empty object on every policy would be
   // a key that is always present and therefore says nothing, and it would

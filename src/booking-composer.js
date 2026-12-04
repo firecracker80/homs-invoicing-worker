@@ -91,7 +91,20 @@ function composeBooking(payload, tenantProfile) {
       pets: payload.pets ?? null
     },
     guest: { ...payload.guest, language: payload.language || null },
-    stay: { checkIn: payload.checkIn, checkOut: payload.checkOut, nights, nightlyRate },
+    // nightsAtBooking is the stay length AS CONFIRMED, and nothing rewrites it.
+    // `nights` is the current length: every reschedule replaces it, which is
+    // correct for pricing (the rent follows the real dates) and wrong for the
+    // cancellation band, because shortening a stay would move it to a cheaper
+    // ladder. Shorten a 60-night stay to 20 and cancel, and the cancellation
+    // priced as a short stay instead of a mid-term notice -- cheaper than
+    // cancelling outright, which is a loophole, not a discount.
+    // bandNightsFromSnapshot takes max(this, the current nights), so extending
+    // into a longer band still moves up -- Yari's decision 2026-12-04, with
+    // both directions costed. This field is the floor, not the answer.
+    stay: {
+      checkIn: payload.checkIn, checkOut: payload.checkOut, nights, nightlyRate,
+      nightsAtBooking: nights,
+    },
     charges: {
       rentTotal,
       cleaningFee,

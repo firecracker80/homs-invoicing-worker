@@ -61,12 +61,33 @@ export const ACCOUNT_COLUMNS = { currency: "Currency", cancellationPolicy: "Canc
 //   grace 24h/7d  full refund within 24h of booking, if check-in is 7+ days off
 //   1n            keep one night, not a share of the rent
 //   1n+50%        one night, plus half of the nights that go unused
+// Mirrors AIRBNB_POLICIES in ../src/policy.js, sentence for sentence --
+// test-portfolio-import.mjs asserts it byte for byte, because an account is
+// provisioned from THIS table and priced by THAT one.
+//
+// The long-stay bands, carried by all five presets. Yari 2026-12-04: without
+// them a preset account priced a 200-night stay exactly like a 3-night one,
+// so none of the band work was reachable by any account.
+//
+// Same thresholds and rules approved 2026-12-03. They are DATA in a stored
+// sentence, not literals in the pricing logic -- bandFor() still reads them
+// off the parsed policy, and an account with its own sentence overrides them.
+//
+// Single-line on purpose. The sentence is written into the GHL custom value
+// wcancellation_policy, which is a single-line field, so the bands are
+// separated by a pipe rather than a newline.
+//
+// All five share ONE long-stay rule, so the named policy differentiates SHORT
+// stays only. A client wanting a different notice period or penalty gets their
+// own sentence.
+const LONG_STAY_BANDS = "midterm 28-89n: 30d 30n, notice 30n | longterm 90n+: spent+20%";
+
 export const CANCELLATION_PRESETS = {
-  flexible: "grace 24h/7d, 24h 1n, check-in 100%",
-  moderate: "grace 24h/7d, 5d 1n+50%, check-in 100%",
-  limited:  "grace 24h/7d, 7d 100%, 14d 50%, check-in 100%",
-  firm:     "grace 24h/7d, 7d 100%, 30d 50%, check-in 100%",
-  strict:   "grace 24h/7d, 7d 100%, 3650d 50%, check-in 100%",
+  flexible: "grace 24h/7d, 24h 1n, check-in 100% | " + LONG_STAY_BANDS,
+  moderate: "grace 24h/7d, 5d 1n+50%, check-in 100% | " + LONG_STAY_BANDS,
+  limited:  "grace 24h/7d, 7d 100%, 14d 50%, check-in 100% | " + LONG_STAY_BANDS,
+  firm:     "grace 24h/7d, 7d 100%, 30d 50%, check-in 100% | " + LONG_STAY_BANDS,
+  strict:   "grace 24h/7d, 7d 100%, 3650d 50%, check-in 100% | " + LONG_STAY_BANDS,
 };
 
 const norm = (s) => String(s ?? "").trim().toLowerCase();

@@ -96,6 +96,43 @@ export const MANUAL_SUFFIX = " — refund to be issued manually";
 // So the caller now says which is which: `stayNights` is the booking's own
 // length, `nights` stays the pricing basis. A cancellation sends only `nights`
 // and resolves to the same value it always did, so nothing it does changes.
+// Which length picks the cancellation band, read from a stored snapshot.
+//
+// Exported and used by BOTH callers -- calcCancellation here and the shortening
+// path in reschedule.js -- on purpose. The fallback below is a judgement about
+// old data, and two copies of it are free to disagree the first time either is
+// touched. One copy cannot.
+//
+// A FLOOR, not a pin. Yari 2026-12-04, with both directions in front of her.
+//
+// The band is the LONGEST the stay has ever been. Shortening can never move it
+// to a cheaper ladder, which is the loophole; extending into a genuinely longer
+// stay still moves it up, which a strict pin would not do:
+//
+//   Booked 20 nights, extended to 90, cancelled after check-in. Pinned to 20
+//   it keeps the SHORT-STAY ladder -- "check-in 100%" -- and charges 9000.
+//   The long-term rule on the same dates charges 1880 (one night spent plus
+//   20% of the rest). A strict pin would take 7120 more off a guest whose stay
+//   really is 90 nights, on exactly the kind of stay DR tenancy law may cover.
+//
+// So: max of the two. Not "the most expensive band" -- a longer band can be
+// cheaper after check-in, and that is fine. It is "the longest commitment this
+// booking has ever carried", which is the thing the band is meant to describe.
+//
+// Bookings confirmed before 2026-12-04 have no nightsAtBooking in KV, and
+// there is nowhere to recover it from: the reschedule history records the dates
+// a stay moved to, and the earliest `from` is not the booked length if the
+// stay was ever rescheduled before this field existed. With no floor they fall
+// back to the current length, exactly what they do today -- this starts
+// applying to bookings taken from here on, and nothing reprices retroactively.
+export function bandNightsFromSnapshot(snapshot) {
+  const current = Number(snapshot?.stay?.nights);
+  const booked = Number(snapshot?.stay?.nightsAtBooking);
+  const valid = (n) => Number.isFinite(n) && n > 0;
+  if (!valid(booked)) return current;
+  return valid(current) ? Math.max(booked, current) : booked;
+}
+
 function bandNightsOf(stay) {
   const declared = Number(stay?.stayNights);
   return Number.isFinite(declared) && declared > 0 ? declared : Number(stay?.nights);
@@ -302,6 +339,10 @@ export function calcCancellation(snapshot, nowMs, tenant, override) {
   const rent = round2(snapshot.charges.rentTotal + earnedAddOns(snapshot));
   const { tier, chargePct, hoursUntil } = cancellationTier(snapshot.stay.checkIn, nowMs, tenant, override, {
     nights: snapshot.stay?.nights,
+    // The band comes from the length booked, the basis from the length now.
+    // Without this a cancellation read the CURRENT nights, so the shortening
+    // loophole closed on the reschedule path stayed open on this one.
+    stayNights: bandNightsFromSnapshot(snapshot),
     nightlyRate: snapshot.stay?.nightlyRate,
     rentBasis: rent,
     bookedAtMs: Date.parse(snapshot.createdAt ?? ""),
