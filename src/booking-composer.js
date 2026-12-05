@@ -6,7 +6,7 @@
 // the enrich path) so older bookings and the ledger keep one shape.
 // The deposit follows the tenant's policy -- see policy.js.
 import { calcSecurityDeposit, round2 } from "./deposit-engine.js";
-import { depositConfigFor, processingFeePctFor } from "./policy.js";
+import { depositConfigFor, processingFeePctFor, describeCancellationPolicy } from "./policy.js";
 
 function nightsBetween(checkIn, checkOut) {
   return Math.round((new Date(checkOut) - new Date(checkIn)) / 86400000);
@@ -105,6 +105,32 @@ function composeBooking(payload, tenantProfile) {
       checkIn: payload.checkIn, checkOut: payload.checkOut, nights, nightlyRate,
       nightsAtBooking: nights,
     },
+    // The cancellation terms AS CONFIRMED, and nothing rewrites them.
+    //
+    // Yari 2026-12-04, with self-service policy editing coming: until now the
+    // cancellation was priced from whatever the ACCOUNT's policy said at the
+    // moment of cancelling, so editing a policy silently repriced every
+    // existing booking -- a guest already mid-stay included. That was tolerable
+    // while only we edited policies and did it rarely. Once a client can toggle
+    // their own terms it becomes routine, and it collides with Ley 358-05
+    // Art. 75 (the provider is bound by the terms "convenidos") and Art. 83(e)
+    // (a clause letting the provider change terms without notice is void).
+    //
+    // So the booking carries its own terms and cancellation.js prices from
+    // these, falling back to the account's for bookings written before this
+    // field existed. Same reasoning as nightsAtBooking directly above.
+    //
+    // Absent, not null, when the account has no policy: a key present on every
+    // booking stops being a signal, and `undefined` here is what makes
+    // cancellation.js fall back rather than price a booking at no terms.
+    ...(tenantProfile?.cancellationPolicy ? {
+      cancellationPolicyAtBooking: tenantProfile.cancellationPolicy,
+      // The guest-facing words, frozen. If the wording is improved later, this
+      // booking keeps what its guest was actually shown -- which is the thing
+      // Art. 75 binds us to and Art. 82 reads in the guest's favour.
+      cancellationNoteAtBooking: describeCancellationPolicy(
+        tenantProfile.cancellationPolicy, payload.language || tenantProfile.locale || "en-US", nights),
+    } : {}),
     charges: {
       rentTotal,
       cleaningFee,

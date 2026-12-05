@@ -243,9 +243,15 @@ function bandTier(band, policy, stay, nowMs, hoursUntil, anchorMs) {
   // the code had kept it as a flagged assumption until she answered.
   //
   // So a month-long or year-long booking made by mistake can still be undone
-  // within 24h of confirming, on the same terms as a weekend. A band may still
-  // override it with its own grace line; nothing drops it by default.
-  if (withinGrace(policy, stay, nowMs, anchorMs)) return { tier: "grace_period", chargePct: 0, hoursUntil: at };
+  // within 24h of confirming, on the same terms as a weekend.
+  //
+  // A band CAN override it with its own grace line, and as of 2026-12-04 that
+  // is actually implemented -- this comment used to claim it while the parser
+  // dropped any band grace clause into `unparsed`. Yari, 2026-12-04: 48 hours
+  // for stays of 28+ nights, because "24 hrs is kinda tight" on a commitment
+  // that size. A band with no grace of its own still inherits the sentence's.
+  const graceHere = band?.grace ? { ...policy, grace: band.grace } : policy;
+  if (withinGrace(graceHere, stay, nowMs, anchorMs)) return { tier: "grace_period", chargePct: 0, hoursUntil: at };
 
   // Long term: a penalty percentage, and ONE formula either side of check-in.
   // Kept = the nights already spent, plus the penalty share of the rent not yet
@@ -327,6 +333,27 @@ export function cancellationTier(checkInDateStr, nowMs, tenant, override, stay) 
   return { tier, chargePct, hoursUntil: round2(hoursUntil) };
 }
 
+/**
+ * The tenant a cancellation must be priced against: the terms the booking was
+ * MADE under, not whatever the account says today.
+ *
+ * Yari 2026-12-04. booking-composer.js freezes `cancellationPolicyAtBooking`
+ * onto every new booking. A booking written before that field existed has
+ * none, and falls back to the account's current policy -- which is exactly
+ * what it has always done, so nothing retroactively changes for old bookings.
+ *
+ * Substituted ONCE, here, so every rule downstream reads the same policy: the
+ * tier ladder, the band, the grace window AND the checked-in exception rule.
+ * Doing it at the cancellationTier call alone would have left the cleaning-fee
+ * exception reading the account's live policy while the money read the
+ * booking's -- two policies deciding one cancellation.
+ */
+export function tenantForBooking(snapshot, tenant) {
+  const frozen = snapshot?.cancellationPolicyAtBooking;
+  if (!frozen) return tenant;
+  return { ...tenant, cancellationPolicy: frozen };
+}
+
 export function calcCancellation(snapshot, nowMs, tenant, override) {
   // The pet fee rides with the rent: part of the rent price, so charged and
   // refunded at whatever share of it the tier keeps. It used to sit outside
@@ -337,7 +364,12 @@ export function calcCancellation(snapshot, nowMs, tenant, override) {
   // the nights tiers stay right: "one night plus half the rest" now counts the
   // pet fee as part of the rest, which is what being part of the price means.
   const rent = round2(snapshot.charges.rentTotal + earnedAddOns(snapshot));
-  const { tier, chargePct, hoursUntil } = cancellationTier(snapshot.stay.checkIn, nowMs, tenant, override, {
+
+  // The booking's own terms govern it. See tenantForBooking above.
+  const booked = tenantForBooking(snapshot, tenant);
+  const policySource = snapshot?.cancellationPolicyAtBooking ? "booking" : "account";
+
+  const { tier, chargePct, hoursUntil } = cancellationTier(snapshot.stay.checkIn, nowMs, booked, override, {
     nights: snapshot.stay?.nights,
     // The band comes from the length booked, the basis from the length now.
     // Without this a cancellation read the CURRENT nights, so the shortening
@@ -396,9 +428,9 @@ export function calcCancellation(snapshot, nowMs, tenant, override) {
   // not silent -- `cleaningRuleDefaulted` says nobody chose, which is exactly
   // what made this defect invisible in the first place.
   const isException = tier === "exception_full_refund";
-  const stated = isLegacyPolicy(tenant)
+  const stated = isLegacyPolicy(booked)
     ? null
-    : (nativeCancellationPolicy(tenant)?.exceptionRefundsCleaning ?? null);
+    : (nativeCancellationPolicy(booked)?.exceptionRefundsCleaning ?? null);
   const exceptionRefundsCleaning = isException && checkedIn && stated === true;
 
   const cleaningRefund = !checkedIn || exceptionRefundsCleaning ? cleaning : 0;
@@ -407,6 +439,14 @@ export function calcCancellation(snapshot, nowMs, tenant, override) {
 
   return {
     tier, chargePct, hoursUntil: round2(hoursUntil),
+    // Which terms priced this: the booking's own, or the account's current
+    // ones because the booking predates the frozen field. Reported rather than
+    // assumed -- "account" on a recent booking means the freeze did not happen.
+    policySource,
+    // The words the guest was shown when they booked, when the booking has
+    // them. Carried through so a refund explanation quotes the booking's own
+    // terms instead of today's.
+    ...(snapshot?.cancellationNoteAtBooking ? { cancellationNote: snapshot.cancellationNoteAtBooking } : {}),
     charge, rentRefund,
     cleaningRefund,
     cleaningRetained,

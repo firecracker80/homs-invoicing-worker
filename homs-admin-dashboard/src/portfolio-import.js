@@ -65,29 +65,25 @@ export const ACCOUNT_COLUMNS = { currency: "Currency", cancellationPolicy: "Canc
 // test-portfolio-import.mjs asserts it byte for byte, because an account is
 // provisioned from THIS table and priced by THAT one.
 //
-// The long-stay bands, carried by all five presets. Yari 2026-12-04: without
-// them a preset account priced a 200-night stay exactly like a 3-night one,
-// so none of the band work was reachable by any account.
+// No long-stay bands in the presets. Yari 2026-12-04: DR law supplies only the
+// 90-day tourist carve-out of Ley 85-25 Art. 2(4) and names no mid-term
+// category, so a preset prices SHORT stays only and anything past 90 nights is
+// the client's own decision on their own sentence. The earlier 28-89 / 90+
+// thresholds were US convention.
 //
-// Same thresholds and rules approved 2026-12-03. They are DATA in a stored
-// sentence, not literals in the pricing logic -- bandFor() still reads them
-// off the parsed policy, and an account with its own sentence overrides them.
+// Removing them does not leave long stays unpriced -- they fall through to the
+// short-stay ladder, which gives $0 on flexible/moderate and 50% on
+// limited/firm/strict for a 400-night booking. The Worker's src/policy.js
+// carries the measured table and the open question.
 //
-// Single-line on purpose. The sentence is written into the GHL custom value
-// wcancellation_policy, which is a single-line field, so the bands are
-// separated by a pipe rather than a newline.
-//
-// All five share ONE long-stay rule, so the named policy differentiates SHORT
-// stays only. A client wanting a different notice period or penalty gets their
-// own sentence.
-const LONG_STAY_BANDS = "midterm 28-89n: 30d 30n, notice 30n | longterm 90n+: spent+20%";
-
+// Mirrored from the Worker's src/policy.js and pinned byte-for-byte against it
+// by test-portfolio-import.mjs, so this block must never be edited alone.
 export const CANCELLATION_PRESETS = {
-  flexible: "grace 24h/7d, 24h 1n, check-in 100% | " + LONG_STAY_BANDS,
-  moderate: "grace 24h/7d, 5d 1n+50%, check-in 100% | " + LONG_STAY_BANDS,
-  limited:  "grace 24h/7d, 7d 100%, 14d 50%, check-in 100% | " + LONG_STAY_BANDS,
-  firm:     "grace 24h/7d, 7d 100%, 30d 50%, check-in 100% | " + LONG_STAY_BANDS,
-  strict:   "grace 24h/7d, 7d 100%, 3650d 50%, check-in 100% | " + LONG_STAY_BANDS,
+  flexible: "grace 24h/7d, 24h 1n, check-in 100%",
+  moderate: "grace 24h/7d, 5d 1n+50%, check-in 100%",
+  limited:  "grace 24h/7d, 7d 100%, 14d 50%, check-in 100%",
+  firm:     "grace 24h/7d, 7d 100%, 30d 50%, check-in 100%",
+  strict:   "grace 24h/7d, 7d 100%, 3650d 50%, check-in 100%",
 };
 
 const norm = (s) => String(s ?? "").trim().toLowerCase();

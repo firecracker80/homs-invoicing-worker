@@ -123,37 +123,61 @@ export function yesNo(v) {
 // one-night stay it is 100%. That is why the format had to grow -- writing
 // Flexible as "keep 100% inside 24h" would take seven times too much from a
 // week-long booking.
-// The long-stay bands, carried by all five presets. Yari 2026-12-04: without
-// them a preset account priced a 200-night stay exactly like a 3-night one,
-// so none of the band work was reachable by any account.
+// No long-stay bands in the presets. Yari 2026-12-04, after Scout researched
+// Dominican law: the only duration line in it is Ley 85-25 Art. 2(4) (rent law,
+// promulgated 14 Aug 2025), which excludes tourist rentals of "no mayor de
+// noventa dias" from that law. It is a carve-out boundary, not a rental
+// taxonomy -- DR law names no mid-term category and says nothing at all about
+// 91-364 nights. The 28-89 and 90+ thresholds that shipped earlier on 12-04
+// were US convention, taken from the policy-change plan; nobody had checked
+// whether DR law said anything before they went in.
 //
-// Same thresholds and rules approved 2026-12-03. They are DATA in a stored
-// sentence, not literals in the pricing logic -- bandFor() still reads them
-// off the parsed policy, and an account with its own sentence overrides them.
+// So a preset prices SHORT stays only, and anything past 90 nights is the
+// client's own decision, carried on their own sentence.
 //
-// Single-line on purpose. The sentence is written into the GHL custom value
-// wcancellation_policy, which is a single-line field, so the bands are
-// separated by a pipe rather than a newline.
+// The band MECHANIC is untouched: bandFor(), bandNightsFromSnapshot(), the
+// parser and the floor-at-booking rule all still work, and an account that
+// writes its own band line still gets it. What is gone is the DEFAULT, because
+// a default threshold is a policy claim about a jurisdiction and this file is
+// not where that claim belongs.
 //
-// All five share ONE long-stay rule, so the named policy differentiates SHORT
-// stays only. A client wanting a different notice period or penalty gets their
-// own sentence.
-const LONG_STAY_BANDS = "midterm 28-89n: 30d 30n, notice 30n | longterm 90n+: spent+20%";
-
+// What removing them actually does, measured -- NOT "long stays go unpriced".
+// A long stay falls through to the short-stay ladder, which was never designed
+// for one, and the result is wrong in opposite directions by preset. On a
+// 400-night $40,000 booking cancelled 10 days out:
+//
+//   flexible, moderate   keep $0       (the ladder has no tier that far out)
+//   limited, firm        keep $20,000  (50% -- HARSHER than the band's $8,000)
+//   strict               keep $20,000  at any distance up to 10 years
+//
+// Both ends are accidents of a ladder meant for a week-long booking, not a
+// decision anybody made. The strict row is the shape Ley 358-05 Art. 83 is
+// written for -- clauses favouring the provider "excesiva o
+// desproporcionadamente" are void. Pinned in test-presets-short-stay-only.mjs
+// so any future preset edit shows these numbers moving.
+//
+// Open with Yari 2026-12-04: "the client decides past 90 nights" has no
+// mechanism yet, only this accidental default. Options put to her are a hold
+// (refuse to auto-price a stay the policy does not cover) or a provisioning
+// requirement (a client taking long stays must configure a band line).
 export const AIRBNB_POLICIES = {
-  flexible: "grace 24h/7d, 24h 1n, check-in 100% | " + LONG_STAY_BANDS,
-  moderate: "grace 24h/7d, 5d 1n+50%, check-in 100% | " + LONG_STAY_BANDS,
-  limited:  "grace 24h/7d, 7d 100%, 14d 50%, check-in 100% | " + LONG_STAY_BANDS,
-  firm:     "grace 24h/7d, 7d 100%, 30d 50%, check-in 100% | " + LONG_STAY_BANDS,
-  strict:   "grace 24h/7d, 7d 100%, 3650d 50%, check-in 100% | " + LONG_STAY_BANDS,
+  flexible: "grace 24h/7d, 24h 1n, check-in 100%",
+  moderate: "grace 24h/7d, 5d 1n+50%, check-in 100%",
+  limited:  "grace 24h/7d, 7d 100%, 14d 50%, check-in 100%",
+  firm:     "grace 24h/7d, 7d 100%, 30d 50%, check-in 100%",
+  strict:   "grace 24h/7d, 7d 100%, 3650d 50%, check-in 100%",
 };
 
 // ---- stay-length bands ------------------------------------------------------
 //
-// Approved by Yari 2026-12-03: under 28 nights is a short stay, 28-89 is
-// mid-term, 90+ is long term. The BANDS are policy; the THRESHOLDS are
-// configuration and must never be literals in this file -- they are read off
-// the client's own policy sentence, which is why the band line carries them.
+// How a band LINE is written. No preset ships one (see AIRBNB_POLICIES above,
+// Yari 2026-12-04) -- these are the rules for a band an ACCOUNT configures on
+// its own sentence. The BANDS are policy; the THRESHOLDS are configuration and
+// must never be literals in this file -- they are read off the client's own
+// policy sentence, which is why the band line carries them. The 28/90 figures
+// in the examples below are illustration, not a recommended threshold: DR law
+// supplies only the 90-day tourist carve-out of Ley 85-25 Art. 2(4) and names
+// no mid-term category at all.
 //
 // One custom value, one band per LINE. A second custom value would fail
 // blank-and-silent on a cloned account, which is the shape that has cost this
@@ -195,10 +219,33 @@ function parseBandLine(line) {
     noticeNights: null,
     penalty: null,
     checkedInChargePct: null,
+    // A band may set its OWN grace window. Yari 2026-12-04: "you can use a
+    // 48hrs grace period for 28+days, 24 hrs is kinda tight" -- a month-long
+    // booking is a bigger commitment than a weekend and deserves longer to
+    // undo. null means the band does not override, and the sentence-level
+    // grace carries into it, which is what every band did before today.
+    //
+    // This file's own comment claimed bands could already do this. They could
+    // not: "grace 48h/7d" inside a band line landed in `unparsed`. Found by
+    // testing it rather than trusting the comment, 2026-12-04.
+    grace: null,
     unparsed: [],
   };
 
   for (const part of rest.split(/[,;]+/).map((x) => x.trim()).filter(Boolean)) {
+    // "grace 48h/7d" -- this band's own grace window. Checked FIRST: it
+    // carries two durations and a slash, and the generic window matcher below
+    // would otherwise read the 48h as a tier window and silently price it as
+    // one. Same shape as the sentence-level clause, deliberately.
+    const bg = part.match(/^grace\s+(\d+(?:\.\d+)?)\s*([a-z]+)\s*\/\s*(\d+(?:\.\d+)?)\s*([a-z]+)$/i);
+    if (bg) {
+      band.grace = graceOf({
+        withinHoursOfBooking: hoursOf(bg[1], bg[2]),
+        minHoursBeforeCheckIn: hoursOf(bg[3], bg[4]),
+      });
+      continue;
+    }
+
     // "spent+20%" -- the long-term penalty. Checked first because it carries a
     // share and would otherwise be read as a bare percentage.
     const spent = part.match(/^spent\s*\+\s*(\d+(?:\.\d+)?)\s*%$/i);
@@ -236,6 +283,98 @@ function parseBandLine(line) {
 // by a midterm band somebody wrote with a careless upper bound. Returns null
 // when nothing matches, which is what keeps every account with no bands
 // configured behaving exactly as it does today.
+// ---- the guest-facing note -------------------------------------------------
+//
+// Yari 2026-12-04: every booking carries a note saying which cancellation
+// policy was in play when it was made. Built from the PARSED policy, never
+// from the client's raw sentence -- the sentence is an internal format and a
+// client could put anything in it, so it is not shown to a guest.
+//
+// Frozen onto the booking at confirmation (booking-composer.js). If this
+// wording is ever improved, an existing booking keeps the words its guest was
+// actually shown, which is the point of the note: Ley 358-05 Art. 75 binds the
+// provider to the terms "convenidos", and Art. 82 reads an ambiguous clause in
+// the consumer's favour, so what the guest saw is the thing that matters.
+//
+// es-DO for Spanish accounts. Never a mix of the two in one sentence.
+const NOTE_TEXT = {
+  en: {
+    grace: (h) => "Cancel within " + h + " hours of booking for a full refund.",
+    graceMin: (d) => " Applies when you book at least " + d + " days before check-in.",
+    freeUntil: (d) => "Free cancellation until " + d + " days before check-in.",
+    pctInside: (p) => " After that, " + p + "% of the nights not used is kept.",
+    noticeAfter: (n) => " Once the stay has begun, " + n + " nights' notice is required.",
+    checkedIn: "After check-in the stay is charged in full.",
+    longStayFrom: (n) => "For stays of " + n + " nights or more: ",
+    none: "No cancellation terms are recorded for this booking.",
+  },
+  es: {
+    grace: (h) => "Cancela dentro de " + h + " horas de la reserva y se reembolsa todo.",
+    graceMin: (d) => " Aplica si reservas al menos " + d + " dias antes de la llegada.",
+    freeUntil: (d) => "Cancelacion gratis hasta " + d + " dias antes de la llegada.",
+    pctInside: (p) => " Despues de eso se retiene el " + p + "% de las noches no usadas.",
+    noticeAfter: (n) => " Una vez iniciada la estadia se requiere aviso de " + n + " noches.",
+    checkedIn: "Despues de la llegada se cobra la estadia completa.",
+    longStayFrom: (n) => "Para estadias de " + n + " noches o mas: ",
+    none: "Esta reserva no tiene terminos de cancelacion registrados.",
+  },
+};
+
+/**
+ * A short guest-readable description of a parsed cancellation policy.
+ *
+ * Deliberately describes only what this system will actually DO -- the grace
+ * window, the long-stay rule, and the after-check-in charge. It makes no
+ * promise about a guest's statutory rights, because whether Ley 358-05 Art. 62
+ * (three business days on a distance sale) reaches a lodging booking is
+ * undetermined and not ours to assert.
+ *
+ * @param {object|null} policy  a parsed policy (parseCancellationPolicy)
+ * @param {string} locale       "es-DO", "en-US", or anything starting es/en
+ * @param {number|null} nights  the stay length, so only the band that applies
+ *                              is described. Omit to describe the band anyway.
+ */
+export function describeCancellationPolicy(policy, locale = "en-US", nights = null) {
+  const t = NOTE_TEXT[/^es/i.test(String(locale)) ? "es" : "en"];
+  if (!policy) return t.none;
+
+  const parts = [];
+
+  // Only the band that would actually apply, when the stay length is known.
+  const band = nights == null
+    ? (policy.bands?.longterm ?? policy.bands?.midterm ?? null)
+    : bandFor(policy, nights);
+
+  // A band's own grace replaces the sentence-level one for that stay, so the
+  // note must state the window the guest would ACTUALLY get -- 48 hours on a
+  // long stay, not the 24 the sentence opens with.
+  const grace = band?.grace ?? policy.grace;
+  if (grace?.withinHoursOfBooking) {
+    let g = t.grace(grace.withinHoursOfBooking);
+    const minH = grace.minHoursBeforeCheckIn;
+    if (minH) g += t.graceMin(Math.round(minH / 24));
+    parts.push(g);
+  }
+
+  if (band) {
+    let b = t.longStayFrom(band.minNights);
+    const tier = band.tiers?.[0];
+    if (tier?.underHours) {
+      b += t.freeUntil(Math.round(tier.underHours / 24));
+      const keptPct = tier.chargePct ?? band.penalty?.remainderPct ?? null;
+      if (keptPct != null) b += t.pctInside(Math.round(keptPct * 100));
+    } else if (band.penalty?.remainderPct != null) {
+      b += t.pctInside(Math.round(band.penalty.remainderPct * 100)).trim();
+    }
+    if (band.noticeNights) b += t.noticeAfter(band.noticeNights);
+    parts.push(b);
+  }
+
+  if (policy.checkedInChargePct === 1 && !band?.noticeNights) parts.push(t.checkedIn);
+
+  return parts.length ? parts.join(" ") : t.none;
+}
+
 export function bandFor(policy, nights) {
   const n = Number(nights);
   if (!Number.isFinite(n) || n <= 0) return null;

@@ -80,12 +80,36 @@ const LUMINARA_SHAPED = [
 }
 
 // ---- 4. a real policy clears the guard --------------------------------
+// Re-expressed 2026-12-04: this case used to assert that the preset arrived
+// carrying a mid-term band. Presets no longer ship bands (Yari's decision --
+// DR law has no mid-term category), so the band assertion was inverted rather
+// than deleted. What the case is actually for is unchanged: a configured
+// policy clears the guard, and it expands into something usable.
 {
   const ok = [...LUMINARA_SHAPED, cv("WCancellation Policy", "wcancellation_policy", "moderate")];
   const out = buildTenantFromCustomValues(ok, "pit", null);
+  const pol = out.tenant.cancellationPolicy;
   assert.deepStrictEqual(out.missingRequired, []);
-  assert.ok(out.tenant.cancellationPolicy.bands.midterm, "and the preset's bands came with it");
-  console.log("4) A configured policy clears the guard and brings its bands");
+  assert.ok(pol.tiers.length > 0, "the name expanded into a real short-stay ladder");
+  assert.strictEqual(pol.checkedInChargePct, 1, "and check-in still charges in full");
+  assert.ok(!pol.bands || Object.keys(pol.bands).length === 0,
+    "and it brought NO bands -- a preset prices short stays only");
+  console.log("4) A configured preset clears the guard and prices short stays only");
+}
+
+// ---- 4b. a client's OWN band line still reaches the pricing -------------
+// The mechanic has to stay reachable, or "the client decides past 90 nights"
+// is not a decision they can express. This is the case that proves removing
+// the preset defaults did not remove the capability.
+{
+  const sentence = "grace 24h/7d, 5d 1n+50%, check-in 100% | longterm 90n+: spent+20%";
+  const own = [...LUMINARA_SHAPED, cv("WCancellation Policy", "wcancellation_policy", sentence)];
+  const out = buildTenantFromCustomValues(own, "pit", null);
+  const pol = out.tenant.cancellationPolicy;
+  assert.deepStrictEqual(out.missingRequired, []);
+  assert.ok(pol.bands && pol.bands.longterm, "the account's own long-stay band parsed");
+  assert.deepStrictEqual(pol.unparsed ?? [], [], "and nothing in the sentence was unreadable");
+  console.log("4b) A client's own band line still parses and prices");
 }
 
 // ---- the endpoint ------------------------------------------------------
