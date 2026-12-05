@@ -161,6 +161,9 @@ const book = (nights, sentence, language) => {
   assert.ok(en.includes("30 nights"), "and the notice period");
 
   const es = describeCancellationPolicy(parseCancellationPolicy(GENEROUS), "es-DO", 60);
+  // 24, not 48: GENEROUS deliberately carries no band grace of its own, which
+  // is a valid configuration. The 48-hour band grace is covered in full by
+  // test-band-grace-window.mjs.
   assert.ok(/Cancela dentro de 24 horas/.test(es), "es-DO grace: " + es);
   assert.ok(es.includes("28 noches o mas"), "es-DO threshold");
   assert.ok(es.includes("20%"), "es-DO share");
@@ -172,6 +175,53 @@ const book = (nights, sentence, language) => {
     assert.ok(!en.includes(word), "the English note contains no Spanish: " + word);
   }
   console.log("8) The note states the grace window, threshold, free window, share and notice");
+}
+
+// ---- 8b. the note never promises a FULL refund -------------------------
+// Found by Cadence 2026-12-04 before publishing it. The note said "for a full
+// refund", which is a phrase Yari has banned from guest-facing copy AND is
+// untrue: the processing fee is retained in EVERY tier, grace included.
+// Measured on a 7,022 booking inside grace -- 6,650 returned, 372 kept.
+{
+  const p = parseCancellationPolicy(GENEROUS);
+  for (const [locale, banned] of [
+    ["en-US", [/full refund/i, /refunded in full/i, /everything is returned/i]],
+    ["es-DO", [/reembolso completo/i, /reembolso total/i, /se reembolsa todo/i]],
+  ]) {
+    for (const nights of [5, 60]) {
+      const note = describeCancellationPolicy(p, locale, nights, { hasProcessingFee: true });
+      for (const re of banned) {
+        assert.ok(!re.test(note), locale + " note must not say " + re + ": " + note);
+      }
+    }
+  }
+  // and when a fee IS carried, the note says it is not refunded
+  const withFee = describeCancellationPolicy(p, "en-US", 60, { hasProcessingFee: true });
+  assert.ok(/processing fee is not refunded/i.test(withFee), "the fee is disclosed: " + withFee);
+  const esFee = describeCancellationPolicy(p, "es-DO", 60, { hasProcessingFee: true });
+  assert.ok(/comision de procesamiento no se reembolsa/i.test(esFee), esFee);
+
+  // an account with NO processing fee is not told about one
+  const noFee = describeCancellationPolicy(p, "en-US", 60, { hasProcessingFee: false });
+  assert.ok(!/processing fee/i.test(noFee), "no fee, no mention of one: " + noFee);
+  console.log("8b) The note never promises a full refund, and discloses the fee when there is one");
+}
+
+// ---- 8c. the kept share is the CLIENT's number, not a constant ----------
+// Cadence asked whether the generator reads the parsed value or a hardcoded
+// 20. It reads the parsed value, and this is the proof.
+{
+  for (const pct of [5, 20, 37.5, 100]) {
+    const sentence = "grace 24h/7d, 5d 1n+50%, check-in 100% | longterm 28n+: grace 48h/7d, 30d spent+" + pct + "%, notice 30n";
+    const note = describeCancellationPolicy(parseCancellationPolicy(sentence), "en-US", 60);
+    assert.ok(note.includes(Math.round(pct) + "%"),
+      "a client who sets " + pct + "% is described as " + pct + "%: " + note);
+  }
+  // and the threshold likewise
+  const from40 = "grace 24h/7d, 5d 1n+50%, check-in 100% | longterm 40n+: 30d spent+20%, notice 30n";
+  const note40 = describeCancellationPolicy(parseCancellationPolicy(from40), "en-US", 60);
+  assert.ok(note40.includes("40 nights or more"), "the threshold is the client's too: " + note40);
+  console.log("8c) The share and threshold in the note are the client's own values");
 }
 
 // ---- 9. the note describes only the band that APPLIES ------------------

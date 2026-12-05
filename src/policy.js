@@ -304,23 +304,33 @@ function parseBandLine(line) {
 // es-DO for Spanish accounts. Never a mix of the two in one sentence.
 const NOTE_TEXT = {
   en: {
-    grace: (h) => "Cancel within " + h + " hours of booking for a full refund.",
+    // NOT "a full refund". Found by Cadence 2026-12-04 and confirmed by
+    // measurement: inside grace a 7,022 booking returns 6,650, because the
+    // processing fee is retained in every tier (feeRetained). "Full refund"
+    // was both a phrase Yari has banned from guest-facing copy and factually
+    // untrue. This states what is CHARGED, which the note can always promise
+    // accurately without knowing the fee.
+    grace: (h) => "Cancel within " + h + " hours of booking and the stay is not charged.",
     graceMin: (d) => " Applies when you book at least " + d + " days before check-in.",
     freeUntil: (d) => "Free cancellation until " + d + " days before check-in.",
     pctInside: (p) => " After that, " + p + "% of the nights not used is kept.",
     noticeAfter: (n) => " Once the stay has begun, " + n + " nights' notice is required.",
     checkedIn: "After check-in the stay is charged in full.",
     longStayFrom: (n) => "For stays of " + n + " nights or more: ",
+    // Stated only when the booking actually carries one, so an account with no
+    // processing fee is not told about a fee it does not charge.
+    fee: "The processing fee is not refunded.",
     none: "No cancellation terms are recorded for this booking.",
   },
   es: {
-    grace: (h) => "Cancela dentro de " + h + " horas de la reserva y se reembolsa todo.",
+    grace: (h) => "Cancela dentro de " + h + " horas de la reserva y no se cobra la estadia.",
     graceMin: (d) => " Aplica si reservas al menos " + d + " dias antes de la llegada.",
     freeUntil: (d) => "Cancelacion gratis hasta " + d + " dias antes de la llegada.",
     pctInside: (p) => " Despues de eso se retiene el " + p + "% de las noches no usadas.",
     noticeAfter: (n) => " Una vez iniciada la estadia se requiere aviso de " + n + " noches.",
     checkedIn: "Despues de la llegada se cobra la estadia completa.",
     longStayFrom: (n) => "Para estadias de " + n + " noches o mas: ",
+    fee: "La comision de procesamiento no se reembolsa.",
     none: "Esta reserva no tiene terminos de cancelacion registrados.",
   },
 };
@@ -338,8 +348,12 @@ const NOTE_TEXT = {
  * @param {string} locale       "es-DO", "en-US", or anything starting es/en
  * @param {number|null} nights  the stay length, so only the band that applies
  *                              is described. Omit to describe the band anyway.
+ * @param {object} opts          hasProcessingFee: the booking carries a
+ *                               processing fee, which is never refunded in any
+ *                               tier. Stated only when true, so an account
+ *                               that charges none says nothing about one.
  */
-export function describeCancellationPolicy(policy, locale = "en-US", nights = null) {
+export function describeCancellationPolicy(policy, locale = "en-US", nights = null, opts = {}) {
   const t = NOTE_TEXT[/^es/i.test(String(locale)) ? "es" : "en"];
   if (!policy) return t.none;
 
@@ -376,6 +390,9 @@ export function describeCancellationPolicy(policy, locale = "en-US", nights = nu
   }
 
   if (policy.checkedInChargePct === 1 && !band?.noticeNights) parts.push(t.checkedIn);
+
+  // Last, because it qualifies everything above it.
+  if (opts.hasProcessingFee) parts.push(t.fee);
 
   return parts.length ? parts.join(" ") : t.none;
 }

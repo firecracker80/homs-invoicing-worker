@@ -129,7 +129,10 @@ function composeBooking(payload, tenantProfile) {
       // booking keeps what its guest was actually shown -- which is the thing
       // Art. 75 binds us to and Art. 82 reads in the guest's favour.
       cancellationNoteAtBooking: describeCancellationPolicy(
-        tenantProfile.cancellationPolicy, payload.language || tenantProfile.locale || "en-US", nights),
+        tenantProfile.cancellationPolicy, payload.language || tenantProfile.locale || "en-US", nights,
+        // The processing fee is retained in every tier, grace included, so the
+        // note has to say so when the booking carries one.
+        { hasProcessingFee: processingFee > 0 }),
     } : {}),
     charges: {
       rentTotal,
