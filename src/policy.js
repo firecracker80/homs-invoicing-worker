@@ -186,14 +186,19 @@ export const AIRBNB_POLICIES = {
 // SENTENCE holding three bands is something no human gets right twice, which
 // was the whole argument for keeping it human-writable.
 //
-//   grace 24h/7d, 24h 1n, check-in 100%
-//   midterm 28-89n: 30d 30n, notice 30n
-//   longterm 90n+: spent+20%
+//   grace 24h/7d, 5d 1n+50%, check-in 100%
+//   longterm 28n+: grace 48h/7d, 30d spent+20%, notice 30n
 //
-// midterm, in Yari's words: 30+ days before check-in is a full refund; under 30
-// days the guest pays the first 30 nights (or all of them, if the stay is
-// shorter) and the rest is refunded; after check-in they give 30 days' notice
-// and pay through the notice period, with the unused remainder refunded.
+// ONE band kind: `longterm`. The mid-term kind was removed 2026-12-04 and a
+// line beginning "midterm" no longer parses -- it lands in `unparsed`. A
+// bounded band is still possible, as `longterm 28-89n: ...`.
+//
+// The shape above is the one Yari chose on 2026-12-04, in her terms: free
+// outside 30 days; inside 30 days the client keeps 20% of the nights not used;
+// once the stay has begun the guest gives 30 nights' notice and pays through
+// it, with the unused remainder refunded. 48 hours to undo the booking
+// outright, against 24 on a short stay, because "24 hrs is kinda tight" on a
+// commitment that size.
 //
 //   30d 30n     under 30 days' notice, keep 30 nights (capped at the stay)
 //   notice 30n  once checked in, keep the nights spent plus 30 more
@@ -205,7 +210,7 @@ export const AIRBNB_POLICIES = {
 // spent are zero and it collapses to "penalty% of the whole rent" on its own.
 //
 //   spent+20%   keep the nights spent, plus 20% of what is left
-const BAND_LINE = /^\s*(midterm|longterm)\s+(\d+)\s*(?:-\s*(\d+)\s*)?n\s*(\+)?\s*:\s*(.+)$/i;
+const BAND_LINE = /^\s*(longterm)\s+(\d+)\s*(?:-\s*(\d+)\s*)?n\s*(\+)?\s*:\s*(.+)$/i;
 
 function parseBandLine(line) {
   const m = line.match(BAND_LINE);
@@ -342,7 +347,7 @@ export function describeCancellationPolicy(policy, locale = "en-US", nights = nu
 
   // Only the band that would actually apply, when the stay length is known.
   const band = nights == null
-    ? (policy.bands?.longterm ?? policy.bands?.midterm ?? null)
+    ? (policy.bands?.longterm ?? null)
     : bandFor(policy, nights);
 
   // A band's own grace replaces the sentence-level one for that stay, so the
@@ -378,14 +383,20 @@ export function describeCancellationPolicy(policy, locale = "en-US", nights = nu
 export function bandFor(policy, nights) {
   const n = Number(nights);
   if (!Number.isFinite(n) || n <= 0) return null;
-  for (const kind of ["longterm", "midterm"]) {
-    const b = policy?.bands?.[kind];
-    if (!b) continue;
-    if (n < b.minNights) continue;
-    if (b.maxNights != null && n > b.maxNights) continue;
-    return { kind, ...b };
-  }
-  return null;
+  // ONE band. Yari 2026-12-04: the mid-term kind is gone, because DR law has
+  // no mid-term category to model (Ley 85-25 Art. 2(4) supplies a 90-day
+  // tourist carve-out and nothing else) and the chosen shape uses a single
+  // long-stay rule from 28 nights. `longterm` still accepts a closed range,
+  // so an account wanting a bounded band can still state one.
+  //
+  // A sentence that still says "midterm ..." no longer parses as a band and
+  // lands in `unparsed`, where somebody can see it -- which is the right
+  // failure, and pinned by test-stay-length-bands.mjs.
+  const b = policy?.bands?.longterm;
+  if (!b) return null;
+  if (n < b.minNights) return null;
+  if (b.maxNights != null && n > b.maxNights) return null;
+  return { kind: "longterm", ...b };
 }
 
 const hoursOf = (n, unit) => (/^h/i.test(unit) ? Number(n) : Number(n) * 24);
@@ -426,13 +437,11 @@ export const POLICY_ALIASES = {
 export const POLICY_LABELS = {
   es: {
     flexible: "Abierta", moderate: "Equilibrada", limited: "Compartida",
-    firm: "Protegida", strict: "Fija",
-    midterm: "Mensual", longterm: "Largo plazo",
+    firm: "Protegida", strict: "Fija", longterm: "Largo plazo",
   },
   en: {
     flexible: "Open", moderate: "Balanced", limited: "Shared",
-    firm: "Protected", strict: "Fixed",
-    midterm: "Monthly", longterm: "Long stay",
+    firm: "Protected", strict: "Fixed", longterm: "Long stay",
   },
 };
 
@@ -481,8 +490,11 @@ export function parseCancellationPolicy(text) {
   //
   // `keep` is why this is a function and not a loop written out twice. The
   // account's OWN band lines are read first and must win: a client who writes
-  // "Moderate | midterm 28-89n: 15d 10n" gets their mid-term rule and the
-  // preset's long-term one, not the preset's version of both.
+  // "Moderate | longterm 28n+: 15d 10n" gets the short-stay ladder of the
+  // Balanced preset and their own long-stay rule. Since 2026-12-04 no preset
+  // carries a band of its own, so there is nothing of the preset's to lose --
+  // but the precedence still matters for a sentence that names a preset and
+  // overrides it, which is the shape the dashboard will compose.
   const takeBandLines = (text) => {
     const rest = [];
     for (const line of String(text ?? "").split(/[\n|]+/).map((l) => l.trim()).filter(Boolean)) {

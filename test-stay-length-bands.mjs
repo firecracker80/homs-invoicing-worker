@@ -25,19 +25,31 @@ const CHECK_IN = "2026-07-10";
 const ANCHOR = Date.parse("2026-07-10T19:00:00.000Z");   // checkInHour 15, tz -4
 const LF = String.fromCharCode(10);
 
-const POLICY = [
+// TWO sentences since 2026-12-04, because there is now ONE band kind.
+//
+// The mid-term kind was removed (Yari: DR law has no mid-term category, and
+// the chosen shape uses a single long-stay rule). `longterm` still takes a
+// closed range, so both SHAPES are still reachable and still tested -- the
+// notice shape on a bounded band, and the penalty shape on an open-ended one.
+// They can no longer share one sentence: two lines of the same kind means the
+// first one wins, which case 2b pins.
+const NOTICE_POLICY = [
   "grace 24h/7d, 24h 1n, check-in 100%",
-  "midterm 28-89n: 30d 30n, notice 30n",
+  "longterm 28-89n: 30d 30n, notice 30n",
+].join(LF);
+const PENALTY_POLICY = [
+  "grace 24h/7d, 24h 1n, check-in 100%",
   "longterm 90n+: spent+20%",
 ].join(LF);
 
-const tenant = { cancellationPolicy: parseCancellationPolicy(POLICY) };
+const tenantNotice = { cancellationPolicy: parseCancellationPolicy(NOTICE_POLICY) };
+const tenantPenalty = { cancellationPolicy: parseCancellationPolicy(PENALTY_POLICY) };
 
 // Cancelled `hoursBeforeCheckIn` before check-in (negative = already in the
 // stay), on a booking confirmed long enough ago to be outside the grace window.
-const tierFor = (nights, hoursBeforeCheckIn, { rate = 100 } = {}) => {
+const tierFor = (nights, hoursBeforeCheckIn, { rate = 100, t = tenantNotice } = {}) => {
   const nowMs = ANCHOR - hoursBeforeCheckIn * HOUR;
-  return cancellationTier(CHECK_IN, nowMs, tenant, null, {
+  return cancellationTier(CHECK_IN, nowMs, t, null, {
     nights, nightlyRate: rate, rentBasis: nights * rate,
     bookedAtMs: ANCHOR - 400 * DAY,
   });
@@ -45,18 +57,23 @@ const tierFor = (nights, hoursBeforeCheckIn, { rate = 100 } = {}) => {
 
 // ---- 1. the policy sentence parses with nothing left over ------------------
 {
-  const p = tenant.cancellationPolicy;
-  assert.deepStrictEqual(p.unparsed, [],
-    `every clause has to be understood -- leftovers mean a rule that silently does nothing: ${JSON.stringify(p.unparsed)}`);
-  assert.strictEqual(p.bands.midterm.minNights, 28);
-  assert.strictEqual(p.bands.midterm.maxNights, 89);
-  assert.strictEqual(p.bands.midterm.noticeNights, 30);
-  assert.strictEqual(p.bands.longterm.minNights, 90);
-  assert.strictEqual(p.bands.longterm.maxNights, null, "90n+ is open-ended");
-  assert.deepStrictEqual(p.bands.longterm.penalty, { spent: true, remainderPct: 0.2 });
-  // The short-stay band is untouched by the band lines sitting beside it.
-  assert.deepStrictEqual(p.tiers, [{ underHours: 24, nights: 1, remainderPct: 0 }]);
-  console.log("1) One sentence, three bands, nothing unparsed, short-stay tiers intact");
+  for (const [label, t] of [["notice", tenantNotice], ["penalty", tenantPenalty]]) {
+    const p = t.cancellationPolicy;
+    assert.deepStrictEqual(p.unparsed, [],
+      `${label}: every clause has to be understood -- leftovers mean a rule that silently does nothing: ${JSON.stringify(p.unparsed)}`);
+    // The short-stay ladder is untouched by the band line sitting beside it.
+    assert.deepStrictEqual(p.tiers, [{ underHours: 24, nights: 1, remainderPct: 0 }]);
+    assert.strictEqual(p.bands?.midterm, undefined, `${label}: there is no mid-term kind any more`);
+  }
+  const n = tenantNotice.cancellationPolicy.bands.longterm;
+  assert.strictEqual(n.minNights, 28);
+  assert.strictEqual(n.maxNights, 89, "a closed range is still expressible");
+  assert.strictEqual(n.noticeNights, 30);
+  const g = tenantPenalty.cancellationPolicy.bands.longterm;
+  assert.strictEqual(g.minNights, 90);
+  assert.strictEqual(g.maxNights, null, "90n+ is open-ended");
+  assert.deepStrictEqual(g.penalty, { spent: true, remainderPct: 0.2 });
+  console.log("1) Both band shapes parse, nothing unparsed, short-stay tiers intact");
 }
 
 // ---- 2. THE TRAP a band line exists to avoid ------------------------------
@@ -65,7 +82,7 @@ const tierFor = (nights, hoursBeforeCheckIn, { rate = 100 } = {}) => {
 // band lines were pulled out first, "midterm 28-89n: 30d 30n" was read as a
 // short-stay tier keeping EIGHTY-NINE nights inside 30 days.
 {
-  const tiers = tenant.cancellationPolicy.tiers;
+  const tiers = tenantNotice.cancellationPolicy.tiers;
   assert.ok(!tiers.some((t) => t.nights === 89),
     "89 nights is the band's upper bound being misread as a nights-kept rule");
   assert.ok(!tiers.some((t) => t.underHours === 720),
@@ -73,15 +90,55 @@ const tierFor = (nights, hoursBeforeCheckIn, { rate = 100 } = {}) => {
   console.log("2) A band's own numbers never leak into the short-stay tiers");
 }
 
+// ---- 2b. a "midterm" line is no longer a band, and SAYS so --------------
+// The mid-term kind was removed 2026-12-04. The thing that must not happen is
+// it being silently ignored: an account whose sentence still says "midterm ..."
+// has to surface, not quietly lose its long-stay rule and price a 60-night
+// cancellation off the short-stay ladder.
+{
+  const legacy = parseCancellationPolicy([
+    "grace 24h/7d, 24h 1n, check-in 100%",
+    "midterm 28-89n: 30d 30n, notice 30n",
+  ].join(LF));
+  assert.strictEqual(legacy.bands?.midterm, undefined, "there is no such kind");
+  assert.ok(!legacy.bands || Object.keys(legacy.bands).length === 0,
+    "and no band was built from it at all");
+  assert.ok(legacy.unparsed.length > 0,
+    "and the line surfaces in unparsed instead of vanishing: " + JSON.stringify(legacy.unparsed));
+  assert.strictEqual(bandFor(legacy, 60), null, "so 60 nights selects no band at all");
+  console.log("2b) A legacy mid-term line surfaces in unparsed rather than vanishing");
+}
+
+// ---- 2c. two bands of the same kind: the first one wins -----------------
+// There is one kind now, so a sentence cannot carry two bands. If somebody
+// writes two anyway, the FIRST is kept -- which is the same precedence that
+// lets an account override a preset. Pinned because the alternative (last one
+// wins) would make a sentence's meaning depend on line order in a way nobody
+// would expect.
+{
+  const two = parseCancellationPolicy([
+    "grace 24h/7d, 24h 1n, check-in 100%",
+    "longterm 28n+: notice 30n",
+    "longterm 90n+: spent+20%",
+  ].join(LF));
+  assert.strictEqual(two.bands.longterm.minNights, 28, "the first band line wins");
+  assert.strictEqual(two.bands.longterm.noticeNights, 30);
+  assert.strictEqual(two.bands.longterm.penalty, null, "the second line's rule is not merged in");
+  console.log("2c) Two band lines of one kind: the first wins, nothing merges");
+}
+
 // ---- 3. band selection, including both edges ------------------------------
 {
-  const p = tenant.cancellationPolicy;
-  assert.strictEqual(bandFor(p, 27), null, "27 nights is a short stay");
-  assert.strictEqual(bandFor(p, 28).kind, "midterm", "28 is the first mid-term night");
-  assert.strictEqual(bandFor(p, 89).kind, "midterm", "89 is the last");
-  assert.strictEqual(bandFor(p, 90).kind, "longterm", "90 is the first long-term night");
-  assert.strictEqual(bandFor(p, 365).kind, "longterm");
-  console.log("3) 27 short, 28-89 mid-term, 90+ long term -- both edges included");
+  const p = tenantNotice.cancellationPolicy;
+  assert.strictEqual(bandFor(p, 27), null, "27 nights is below the band");
+  assert.strictEqual(bandFor(p, 28).kind, "longterm", "28 is the first night in it");
+  assert.strictEqual(bandFor(p, 89).kind, "longterm", "89 is the last");
+  assert.strictEqual(bandFor(p, 90), null, "90 is past a CLOSED band's top, so no band");
+  const q = tenantPenalty.cancellationPolicy;
+  assert.strictEqual(bandFor(q, 89), null, "89 is below an open band starting at 90");
+  assert.strictEqual(bandFor(q, 90).kind, "longterm", "90 is its first night");
+  assert.strictEqual(bandFor(q, 365).kind, "longterm", "and it never ends");
+  console.log("3) Both edges of a closed band, and the open edge of an open one");
 }
 
 // ---- 4. a short stay is untouched by any of this -------------------------
@@ -111,7 +168,7 @@ const tierFor = (nights, hoursBeforeCheckIn, { rate = 100 } = {}) => {
 // 45 nights at 100 = 4500. Keep 30 nights = 3000, refund 1500.
 {
   const t = tierFor(45, 20 * 24);
-  assert.strictEqual(t.tier, "midterm_under_720h");
+  assert.strictEqual(t.tier, "longterm_under_720h");
   assert.strictEqual(round2(t.chargePct * 4500), 3000, "30 of the 45 nights are paid for");
   console.log("6) Mid-term inside 30 days keeps the first 30 nights");
 }
@@ -130,7 +187,7 @@ const tierFor = (nights, hoursBeforeCheckIn, { rate = 100 } = {}) => {
 // 40 nights = 4000 kept, 2000 refunded.
 {
   const t = tierFor(60, -10 * 24);
-  assert.strictEqual(t.tier, "midterm_notice");
+  assert.strictEqual(t.tier, "longterm_notice");
   assert.strictEqual(round2(t.chargePct * 6000), 4000,
     "10 nights spent plus 30 nights' notice is 40 of the 60 nights");
   console.log("8) Mid-term after check-in pays the nights spent plus the notice period");
@@ -158,8 +215,8 @@ const tierFor = (nights, hoursBeforeCheckIn, { rate = 100 } = {}) => {
     securityDeposit: { total: 500 },
     payout: { ownerPct: 0.8, cleaningFeeTo: "manager" },
   };
-  const calc = calcCancellation(snapshot, ANCHOR + 10 * DAY, tenant, null);
-  assert.strictEqual(calc.tier, "midterm_notice");
+  const calc = calcCancellation(snapshot, ANCHOR + 10 * DAY, tenantNotice, null);
+  assert.strictEqual(calc.tier, "longterm_notice");
   assert.strictEqual(calc.cleaningRefund, 0, "the guest occupied the property -- the clean still happens");
   assert.strictEqual(calc.cleaningRetained, 120);
   assert.strictEqual(calc.totalRefund, 2000 + 500, "unused nights plus the deposit, and no cleaning");
@@ -169,7 +226,7 @@ const tierFor = (nights, hoursBeforeCheckIn, { rate = 100 } = {}) => {
 // ---- 11. long term before check-in: the penalty on the whole rent -----
 // 120 nights at 100 = 12000. Nothing spent, so 20% of 12000 = 2400 kept.
 {
-  const t = tierFor(120, 60 * 24);
+  const t = tierFor(120, 60 * 24, { t: tenantPenalty });
   assert.strictEqual(t.tier, "longterm_penalty");
   assert.strictEqual(round2(t.chargePct * 12000), 2400, "20% of the rent not yet used");
   console.log("11) Long term before check-in keeps the penalty share of the whole rent");
@@ -179,7 +236,7 @@ const tierFor = (nights, hoursBeforeCheckIn, { rate = 100 } = {}) => {
 // 30 nights in: 3000 for the nights spent, plus 20% of the remaining 9000 =
 // 1800, so 4800 kept and 7200 refunded.
 {
-  const t = tierFor(120, -30 * 24);
+  const t = tierFor(120, -30 * 24, { t: tenantPenalty });
   assert.strictEqual(t.tier, "longterm_penalty", "the same tier either side of check-in");
   assert.strictEqual(round2(t.chargePct * 12000), 4800,
     "3000 for the nights spent, plus 20% of the 9000 not yet used");
@@ -208,7 +265,7 @@ const tierFor = (nights, hoursBeforeCheckIn, { rate = 100 } = {}) => {
 // exactly the thing a later refactor should not quietly reverse.
 {
   const bookedAtMs = ANCHOR - 200 * HOUR;
-  const t = cancellationTier(CHECK_IN, bookedAtMs + 2 * HOUR, tenant, null, {
+  const t = cancellationTier(CHECK_IN, bookedAtMs + 2 * HOUR, tenantPenalty, null, {
     nights: 120, nightlyRate: 100, rentBasis: 12000, bookedAtMs,
   });
   assert.strictEqual(t.tier, "grace_period",
@@ -226,7 +283,7 @@ const tierFor = (nights, hoursBeforeCheckIn, { rate = 100 } = {}) => {
 // (20% of the unused rent). 40 nights looks mid-term, which keeps the first 30
 // of the 40 dropped nights -- 0.75 of the dropped rent instead of 0.20.
 {
-  const t = cancellationTier(CHECK_IN, ANCHOR - 10 * DAY, tenant, null, {
+  const t = cancellationTier(CHECK_IN, ANCHOR - 10 * DAY, tenantPenalty, null, {
     nights: 40,            // dropped nights: the pricing basis
     stayNights: 100,       // the booking's own length: what picks the band
     nightlyRate: 100,
@@ -246,11 +303,11 @@ const tierFor = (nights, hoursBeforeCheckIn, { rate = 100 } = {}) => {
 // 28, and landed on the short-stay ladder -- which at ten days out is a FULL
 // REFUND. A mid-term booking could be shortened for free.
 {
-  const t = cancellationTier(CHECK_IN, ANCHOR - 10 * DAY, tenant, null, {
+  const t = cancellationTier(CHECK_IN, ANCHOR - 10 * DAY, tenantNotice, null, {
     nights: 10, stayNights: 60, nightlyRate: 100, rentBasis: 1000,
     bookedAtMs: ANCHOR - 400 * DAY,
   });
-  assert.strictEqual(t.tier, "midterm_under_720h", "60 nights is mid-term, dropping 10 does not change that");
+  assert.strictEqual(t.tier, "longterm_under_720h", "60 nights is mid-term, dropping 10 does not change that");
   assert.notStrictEqual(t.tier, "full_refund", "which is what it used to be -- free to shorten");
   // They still owe the first 30 nights of a mid-term stay, and all 10 dropped
   // nights sit inside that, so the whole dropped amount is kept.
@@ -262,10 +319,10 @@ const tierFor = (nights, hoursBeforeCheckIn, { rate = 100 } = {}) => {
 // `stayNights` is absent on every cancellation, so it must resolve to exactly
 // what it resolved to before, or the fix changes the path it was not meant to.
 {
-  const withOut = cancellationTier(CHECK_IN, ANCHOR - 10 * DAY, tenant, null, {
+  const withOut = cancellationTier(CHECK_IN, ANCHOR - 10 * DAY, tenantPenalty, null, {
     nights: 100, nightlyRate: 100, rentBasis: 10000, bookedAtMs: ANCHOR - 400 * DAY,
   });
-  const withSame = cancellationTier(CHECK_IN, ANCHOR - 10 * DAY, tenant, null, {
+  const withSame = cancellationTier(CHECK_IN, ANCHOR - 10 * DAY, tenantPenalty, null, {
     nights: 100, stayNights: 100, nightlyRate: 100, rentBasis: 10000, bookedAtMs: ANCHOR - 400 * DAY,
   });
   assert.deepStrictEqual(withOut, withSame,
@@ -277,7 +334,7 @@ const tierFor = (nights, hoursBeforeCheckIn, { rate = 100 } = {}) => {
 // ---- 18. a nonsense stayNights falls back rather than mispricing ---------
 {
   for (const bad of [0, -5, NaN, null, undefined, "sixty"]) {
-    const t = cancellationTier(CHECK_IN, ANCHOR - 10 * DAY, tenant, null, {
+    const t = cancellationTier(CHECK_IN, ANCHOR - 10 * DAY, tenantPenalty, null, {
       nights: 100, stayNights: bad, nightlyRate: 100, rentBasis: 10000,
       bookedAtMs: ANCHOR - 400 * DAY,
     });

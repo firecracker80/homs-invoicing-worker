@@ -21,18 +21,25 @@ const ANCHOR = Date.parse("2026-07-10T19:00:00.000Z");   // checkInHour 15, tz -
 const LF = String.fromCharCode(10);
 const LONG_AGO = ANCHOR - 400 * DAY;                     // never inside grace
 
+// ONE band kind since 2026-12-04, so the two SHAPES need two sentences. The
+// notice shape on a band open from 28 nights, and the penalty shape on its own
+// tenant for the one case that exercises it.
 const BANDS = [
   "grace 24h/7d, 24h 1n, check-in 100%",
-  "midterm 28-89n: 30d 30n, notice 30n",
-  "longterm 90n+: spent+20%",
+  "longterm 28n+: 30d 30n, notice 30n",
 ].join(LF);
 const banded = { cancellationPolicy: parseCancellationPolicy(BANDS) };
+const PENALTY_BANDS = [
+  "grace 24h/7d, 24h 1n, check-in 100%",
+  "longterm 90n+: spent+20%",
+].join(LF);
+const penaltyBanded = { cancellationPolicy: parseCancellationPolicy(PENALTY_BANDS) };
 
 // The shape src/reschedule.js builds: the DROPPED nights as the basis, the
 // whole stay for the band, and how many nights the guest keeps.
-const shorten = ({ stayNights, keptNights, hoursBeforeCheckIn, rate = 100 }) => {
+const shorten = ({ stayNights, keptNights, hoursBeforeCheckIn, rate = 100, t = banded }) => {
   const dropped = stayNights - keptNights;
-  return cancellationTier(CHECK_IN, ANCHOR - hoursBeforeCheckIn * HOUR, banded, null, {
+  return cancellationTier(CHECK_IN, ANCHOR - hoursBeforeCheckIn * HOUR, t, null, {
     nights: dropped, stayNights, keptNights,
     nightlyRate: rate, rentBasis: dropped * rate, bookedAtMs: LONG_AGO,
   });
@@ -46,7 +53,7 @@ const charge = (t, basis) => Math.round(t.chargePct * basis * 100) / 100;
 // It charged all 20 of them: $2,000 of a $2,000 basis.
 {
   const t = shorten({ stayNights: 60, keptNights: 40, hoursBeforeCheckIn: -10 * 24 });
-  assert.strictEqual(t.tier, "midterm_notice");
+  assert.strictEqual(t.tier, "longterm_notice");
   assert.strictEqual(t.chargePct, 0,
     "the guest owes through night 40 and is keeping 40 -- the dropped tail is free");
   assert.strictEqual(charge(t, 2000), 0);
@@ -79,7 +86,7 @@ const charge = (t, basis) => Math.round(t.chargePct * basis * 100) / 100;
 // inside the 90 the guest keeps, so none of the dropped pool is spent. What is
 // left is the 20% of unused rent -- 600 of 3000, not the whole 3000.
 {
-  const t = shorten({ stayNights: 120, keptNights: 90, hoursBeforeCheckIn: -40 * 24 });
+  const t = shorten({ stayNights: 120, keptNights: 90, hoursBeforeCheckIn: -40 * 24, t: penaltyBanded });
   assert.strictEqual(t.tier, "longterm_penalty");
   assert.strictEqual(t.chargePct, 0.2);
   assert.strictEqual(charge(t, 3000), 600, "20% of the dropped rent, with no spent nights in it");
@@ -90,7 +97,7 @@ const charge = (t, basis) => Math.round(t.chargePct * basis * 100) / 100;
 // Nothing is spent yet, so there was never anything to double-charge. This
 // answer was already right and has to stay exactly where it was.
 {
-  const t = shorten({ stayNights: 120, keptNights: 90, hoursBeforeCheckIn: 10 * 24 });
+  const t = shorten({ stayNights: 120, keptNights: 90, hoursBeforeCheckIn: 10 * 24, t: penaltyBanded });
   assert.strictEqual(t.chargePct, 0.2);
   assert.strictEqual(charge(t, 3000), 600);
   console.log("A5) Before check-in the long-term penalty is unchanged");
@@ -104,7 +111,7 @@ const charge = (t, basis) => Math.round(t.chargePct * basis * 100) / 100;
   const t = cancellationTier(CHECK_IN, ANCHOR + 10 * 24 * HOUR, banded, null, {
     nights: 60, nightlyRate: 100, rentBasis: 6000, bookedAtMs: LONG_AGO,
   });
-  assert.strictEqual(t.tier, "midterm_notice");
+  assert.strictEqual(t.tier, "longterm_notice");
   assert.strictEqual(charge(t, 6000), 4000, "a full cancellation prices exactly as it always did");
   console.log("A6) A whole cancellation is untouched -- no keptNights, no change");
 }

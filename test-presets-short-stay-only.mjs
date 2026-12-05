@@ -72,11 +72,10 @@ const snap = (nights) => ({
 // sentence, not a preset, precisely because no preset carries bands now.
 {
   const piped = parseCancellationPolicy(
-    "grace 24h/7d, 24h 1n, check-in 100% | midterm 28-89n: 30d 30n, notice 30n | longterm 90n+: spent+20%");
+    "grace 24h/7d, 24h 1n, check-in 100% | longterm 28n+: grace 48h/7d, 30d spent+20%, notice 30n");
   const newlined = parseCancellationPolicy([
     "grace 24h/7d, 24h 1n, check-in 100%",
-    "midterm 28-89n: 30d 30n, notice 30n",
-    "longterm 90n+: spent+20%",
+    "longterm 28n+: grace 48h/7d, 30d spent+20%, notice 30n",
   ].join(LF));
   assert.deepStrictEqual(piped, newlined, "a pipe and a newline have to mean the same thing");
   for (const name of NAMES) {

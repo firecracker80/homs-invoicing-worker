@@ -22,9 +22,15 @@ const LF = String.fromCharCode(10);
 const CHECK_IN = "2026-07-10";
 const ANCHOR = Date.parse("2026-07-10T19:00:00.000Z");   // checkInHour 15, tz -4
 
+// ONE band kind since 2026-12-04, so the two SHAPES need two sentences: the
+// notice shape open from 28 nights, and the penalty shape on its own tenant
+// for case 3, which is about a stay EXTENDED past 90.
 const tenant = { cancellationPolicy: parseCancellationPolicy([
   "grace 24h/7d, 24h 1n, check-in 100%",
-  "midterm 28-89n: 30d 30n, notice 30n",
+  "longterm 28n+: 30d 30n, notice 30n",
+].join(LF)) };
+const tenantPenalty = { cancellationPolicy: parseCancellationPolicy([
+  "grace 24h/7d, 24h 1n, check-in 100%",
   "longterm 90n+: spent+20%",
 ].join(LF)) };
 
@@ -51,7 +57,7 @@ const snap = ({ nights, nightsAtBooking, rate = 100 }) => ({
 {
   const shortened = calcCancellation(
     snap({ nights: 20, nightsAtBooking: 60 }), ANCHOR - 10 * DAY, tenant, null);
-  assert.strictEqual(shortened.tier, "midterm_under_720h",
+  assert.strictEqual(shortened.tier, "longterm_under_720h",
     "the band follows the 60 nights booked, not the 20 left");
   assert.strictEqual(shortened.charge, 2000, "all 20 remaining nights, the lesser of 30 and the stay");
 
@@ -70,7 +76,7 @@ const snap = ({ nights, nightsAtBooking, rate = 100 }) => ({
 {
   const outright = calcCancellation(
     snap({ nights: 60, nightsAtBooking: 60 }), ANCHOR - 10 * DAY, tenant, null);
-  assert.strictEqual(outright.tier, "midterm_under_720h");
+  assert.strictEqual(outright.tier, "longterm_under_720h");
   assert.strictEqual(outright.charge, 3000, "30 of the 60 nights");
   console.log("2) Cancelling outright is unchanged -- 30 nights of a mid-term stay");
 }
@@ -84,7 +90,7 @@ const snap = ({ nights, nightsAtBooking, rate = 100 }) => ({
 // would have taken 7120 more from a guest whose stay really is 90 nights.
 {
   const extended = calcCancellation(
-    snap({ nights: 90, nightsAtBooking: 20 }), ANCHOR + 2 * HOUR, tenant, null);
+    snap({ nights: 90, nightsAtBooking: 20 }), ANCHOR + 2 * HOUR, tenantPenalty, null);
   assert.strictEqual(extended.tier, "longterm_penalty",
     "the floor is max(20, 90) = 90, so the long-term rule decides it");
   assert.strictEqual(extended.charge, 1880, "1 night spent plus 20% of the other 8900");
@@ -92,7 +98,7 @@ const snap = ({ nights, nightsAtBooking, rate = 100 }) => ({
   // Identical to a stay that was BOOKED at 90 nights -- extending is not a
   // discount and not a penalty, it just lands in the band it belongs to.
   const asBooked90 = calcCancellation(
-    snap({ nights: 90, nightsAtBooking: 90 }), ANCHOR + 2 * HOUR, tenant, null);
+    snap({ nights: 90, nightsAtBooking: 90 }), ANCHOR + 2 * HOUR, tenantPenalty, null);
   assert.strictEqual(asBooked90.charge, extended.charge,
     "an extended 90-night stay prices the same as one booked at 90");
 

@@ -15,7 +15,9 @@ const { POLICY_LABELS, POLICY_ALIASES, policyLabel, airbnbPolicyKey,
         AIRBNB_POLICIES, parseCancellationPolicy } = await import("./src/policy.js");
 
 const POLICY_KEYS = ["flexible", "moderate", "limited", "firm", "strict"];
-const BAND_KEYS = ["midterm", "longterm"];
+// One band kind since 2026-12-04: the mid-term kind was removed, so there is
+// no "Mensual"/"Monthly" label to carry either.
+const BAND_KEYS = ["longterm"];
 
 // ---- 1. both locales name the same things -------------------------------
 // A key present in one locale and missing in the other shows a client a raw
@@ -37,11 +39,11 @@ const BAND_KEYS = ["midterm", "longterm"];
 {
   assert.deepStrictEqual(POLICY_LABELS.es, {
     flexible: "Abierta", moderate: "Equilibrada", limited: "Compartida",
-    firm: "Protegida", strict: "Fija", midterm: "Mensual", longterm: "Largo plazo",
+    firm: "Protegida", strict: "Fija", longterm: "Largo plazo",
   });
   assert.deepStrictEqual(POLICY_LABELS.en, {
     flexible: "Open", moderate: "Balanced", limited: "Shared",
-    firm: "Protected", strict: "Fixed", midterm: "Monthly", longterm: "Long stay",
+    firm: "Protected", strict: "Fixed", longterm: "Long stay",
   });
   console.log("2) The approved wording, pinned exactly");
 }
