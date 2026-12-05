@@ -49,7 +49,47 @@ export const LISTING_COLUMNS = [
 ];
 
 // Carried by the workbook but account-level: one per client, not per listing.
-export const ACCOUNT_COLUMNS = { currency: "Currency", cancellationPolicy: "Cancellation Policy" };
+export const ACCOUNT_COLUMNS = {
+  currency: "Currency",
+  cancellationPolicy: "Cancellation Policy",
+  // The long-stay rule, Yari 2026-12-04: "make it something the client can
+  // fill, check, or toggle themselves... without needing to touch the
+  // automations or worker". The workbook is where a client already fills in
+  // their own terms, so the knobs go here rather than behind a login that does
+  // not exist yet. A preset prices SHORT stays only; this is how a client says
+  // what happens past their own threshold.
+  longStays: "Long Stays Accepted",
+  longStayFrom: "Long Stay From (nights)",
+  longStayFreeWindow: "Free Cancellation Window (days)",
+  longStayKeepPct: "Keep % Inside Window",
+  longStayNotice: "Notice After Check-In (nights)",
+};
+
+// Columns an existing workbook will not have. Absent is normal and silent for
+// these -- the loop below reports a MISSING column, and five new "missing"
+// rows on every workbook ever submitted would bury the one that matters
+// (Cancellation Policy, which is required and guarded in the Worker).
+const OPTIONAL_ACCOUNT_COLUMNS = new Set([
+  "longStays", "longStayFrom", "longStayFreeWindow", "longStayKeepPct", "longStayNotice",
+]);
+
+// Yari's own figures, 2026-12-04, used when a client says yes to long stays
+// and leaves a number blank. Each one is a CLIENT decision, so a blank is
+// reported as defaulted rather than silently filled.
+const LONG_STAY_DEFAULTS = { from: 28, freeWindow: 30, notice: 30 };
+
+// 48 hours to undo a long booking outright, against 24 on a short one -- Yari:
+// "24 hrs is kinda tight" on a commitment that size. Not a column: she stated
+// it as the policy, and every knob offered to a client is one more thing that
+// can be filled in wrongly.
+const LONG_STAY_GRACE = "grace 48h/7d";
+
+const yesish = (v) => /^(y|yes|s|si|sí|true|1|x)$/i.test(String(v ?? "").trim());
+const noish = (v) => /^(n|no|false|0)$/i.test(String(v ?? "").trim());
+const numOrNull = (v) => {
+  const n = Number(String(v ?? "").replace(/[^0-9.]/g, ""));
+  return Number.isFinite(n) && n > 0 ? n : null;
+};
 
 // Airbnb's five standard policies, in the sentence the Worker's
 // parseCancellationPolicy reads, so a human-readable choice and a
@@ -238,7 +278,10 @@ export function accountSettingsFrom(sheet, rows) {
 
   for (const [field, column] of Object.entries(ACCOUNT_COLUMNS)) {
     const values = real.map((r) => ({ rowNumber: r.rowNumber, value: String(r.values[column] ?? "").trim() })).filter((x) => x.value);
-    if (!values.length) { disagreements.push({ field, column, kind: "missing" }); continue; }
+    if (!values.length) {
+      if (!OPTIONAL_ACCOUNT_COLUMNS.has(field)) disagreements.push({ field, column, kind: "missing" });
+      continue;
+    }
     const first = values[0];
     settings[field] = first.value;
     const differing = values.filter((x) => norm(x.value) !== norm(first.value));
@@ -259,6 +302,84 @@ export function accountSettingsFrom(sheet, rows) {
     if (preset) settings.cancellationPolicy = preset;
     else disagreements.push({ field: "cancellationPolicy", column: ACCOUNT_COLUMNS.cancellationPolicy, kind: "needs_review", value: settings.cancellationPolicyLabel });
   }
+
+  // ---- the client's long-stay rule, appended to their short-stay policy ----
+  //
+  // One stored value still: the band is a segment of the SAME sentence,
+  // pipe-separated because wcancellation_policy is a single-line GHL field.
+  // Several custom values is the blank-and-silent failure shape that has cost
+  // this system the most.
+  const answered = settings.longStays !== undefined;
+  const wantsLongStays = answered && yesish(settings.longStays);
+
+  if (answered && !wantsLongStays && !noish(settings.longStays)) {
+    // Neither yes nor no. Never guessed: guessing yes invents terms, guessing
+    // no leaves a long booking priced off a short-stay ladder.
+    disagreements.push({
+      field: "longStays", column: ACCOUNT_COLUMNS.longStays, kind: "needs_review",
+      value: settings.longStays,
+      detail: 'answer Yes or No -- "' + settings.longStays + '" is neither',
+    });
+  } else if (wantsLongStays) {
+    const from = numOrNull(settings.longStayFrom);
+    const freeWindow = numOrNull(settings.longStayFreeWindow);
+    const keepPct = numOrNull(settings.longStayKeepPct);
+    const notice = numOrNull(settings.longStayNotice);
+    const defaulted = [];
+
+    const nFrom = from ?? (defaulted.push("longStayFrom"), LONG_STAY_DEFAULTS.from);
+    const nWindow = freeWindow ?? (defaulted.push("longStayFreeWindow"), LONG_STAY_DEFAULTS.freeWindow);
+    const nNotice = notice ?? (defaulted.push("longStayNotice"), LONG_STAY_DEFAULTS.notice);
+
+    if (keepPct === null) {
+      // THE one figure with no default anywhere in the system, by Yari's
+      // instruction 2026-12-03: a client who has not set a rate must not have
+      // one invented for them, because it decides what a guest loses.
+      disagreements.push({
+        field: "longStayKeepPct", column: ACCOUNT_COLUMNS.longStayKeepPct, kind: "blocker",
+        detail: "a client who accepts long stays has to state the share they keep inside the "
+          + "free-cancellation window. There is deliberately no default: this figure decides "
+          + "what a guest loses, so it is not ours to choose.",
+      });
+    } else if (keepPct > 100) {
+      disagreements.push({
+        field: "longStayKeepPct", column: ACCOUNT_COLUMNS.longStayKeepPct, kind: "blocker",
+        value: settings.longStayKeepPct,
+        detail: "a share over 100% would charge more than the booking is worth",
+      });
+    } else {
+      // THE TRAP, measured 2026-12-04: a window and a share with NO notice
+      // clause charges 100% of the whole stay after check-in -- the harshest
+      // possible outcome, from a sentence that looks moderate. The notice is
+      // defaulted above rather than left out, so this cannot be composed; the
+      // guard stays as the thing that fails if that default is ever removed.
+      if (!nNotice) {
+        disagreements.push({
+          field: "longStayNotice", column: ACCOUNT_COLUMNS.longStayNotice, kind: "blocker",
+          detail: "without a notice period, a cancellation after check-in charges the ENTIRE "
+            + "stay. State the nights of notice required once a long stay has begun.",
+        });
+      } else {
+        const band = "longterm " + nFrom + "n+: " + LONG_STAY_GRACE
+          + ", " + nWindow + "d spent+" + keepPct + "%"
+          + ", notice " + nNotice + "n";
+        settings.longStayBand = band;
+        settings.cancellationPolicy = settings.cancellationPolicy
+          ? settings.cancellationPolicy + " | " + band
+          : band;
+        if (defaulted.length) {
+          disagreements.push({
+            field: "longStayBand", column: ACCOUNT_COLUMNS.longStays, kind: "defaulted",
+            value: band, fields: defaulted,
+            detail: "the client said yes to long stays and left "
+              + defaulted.length + " figure(s) blank, so Yari's own numbers were used. "
+              + "Confirm with the client before provisioning.",
+          });
+        }
+      }
+    }
+  }
+
   return { settings, disagreements };
 }
 
