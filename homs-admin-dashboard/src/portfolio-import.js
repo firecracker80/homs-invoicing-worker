@@ -52,6 +52,10 @@ export const LISTING_COLUMNS = [
 export const ACCOUNT_COLUMNS = {
   currency: "Currency",
   cancellationPolicy: "Cancellation Policy",
+  // The account's own processing-fee rate. Optional: left blank, provisioning
+  // derives it the way it always has (6% where the account has PayPal, 0
+  // otherwise), so no existing workbook changes behaviour. Filled in, it wins.
+  processingFeePct: "Processing Fee %",
   // The long-stay rule, Yari 2026-12-04: "make it something the client can
   // fill, check, or toggle themselves... without needing to touch the
   // automations or worker". The workbook is where a client already fills in
@@ -72,7 +76,7 @@ export const ACCOUNT_COLUMNS = {
 // (Cancellation Policy, which is required and guarded in the Worker).
 const OPTIONAL_ACCOUNT_COLUMNS = new Set([
   "longStays", "longStayFrom", "longStayFreeWindow", "longStayKeepPct", "longStayNotice",
-  "longStayGrace",
+  "longStayGrace", "processingFeePct",
 ]);
 
 // Yari's own figures, 2026-12-04, used when a client says yes to long stays
@@ -336,6 +340,46 @@ export function accountSettingsFrom(sheet, rows) {
     // "Other" and anything unrecognised must never provision silently.
     if (preset) settings.cancellationPolicy = preset;
     else disagreements.push({ field: "cancellationPolicy", column: ACCOUNT_COLUMNS.cancellationPolicy, kind: "needs_review", value: settings.cancellationPolicyLabel });
+  }
+
+  // ---- the client's own processing-fee rate --------------------------------
+  //
+  // A PERCENT, always. 6 means 6%, 0.5 means half a percent, 0 means the owner
+  // absorbs the gateway's cut rather than passing it on. Zero is an answer
+  // here for the same reason it is on the grace column: it is a term the owner
+  // is stating, not a blank.
+  if (settings.processingFeePct !== undefined) {
+    const raw = String(settings.processingFeePct).replace("%", "").trim();
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < 0) {
+      disagreements.push({
+        field: "processingFeePct", column: ACCOUNT_COLUMNS.processingFeePct, kind: "blocker",
+        value: settings.processingFeePct,
+        detail: "a processing fee has to be a percentage, 0 or more. Blank is fine -- it means "
+          + "provisioning derives the rate the way it always has.",
+      });
+      delete settings.processingFeePct;
+    } else if (n > 100) {
+      disagreements.push({
+        field: "processingFeePct", column: ACCOUNT_COLUMNS.processingFeePct, kind: "blocker",
+        value: settings.processingFeePct,
+        detail: "a fee over 100% would charge more than the booking is worth",
+      });
+      delete settings.processingFeePct;
+    } else {
+      // 0.06 typed where 6 was meant. A tenth of a percent is not a rate
+      // anybody sets on purpose, and read as a percent it would quietly
+      // collect almost nothing on every invoice the account ever sends.
+      if (n > 0 && n < 0.1) {
+        disagreements.push({
+          field: "processingFeePct", column: ACCOUNT_COLUMNS.processingFeePct, kind: "needs_review",
+          value: settings.processingFeePct,
+          detail: "this column is a PERCENT: " + raw + " means " + raw + "% of the booking. "
+            + "If a fraction was meant, " + (n * 100) + " is the figure to write.",
+        });
+      }
+      settings.processingFeePct = String(n);
+    }
   }
 
   // ---- the client's long-stay rule, appended to their short-stay policy ----

@@ -99,6 +99,23 @@ function slugOf(cv) {
 const isBlankValue = (v) => v === undefined || v === null || String(v).trim() === "";
 
 // "85" or "85%" -> 0.85. Already-a-fraction ("0.85") passes through unchanged.
+// Always a percent, never a fraction -- deliberately NOT pctToFraction.
+//
+// pctToFraction reads anything <= 1 as already-fractional. For an owner split
+// (70, 80, 85) that ambiguity never bites. For a processing fee it would, and
+// in the guest's favour-reversing direction: a client writing 1 meaning "1%"
+// would be read as 100%, and 0.5 meaning "half a percent" as 50%. The column
+// and the custom value are both named %, so a percent is what this reads.
+//
+// Out of range returns null, which leaves processingFeePct null and lets
+// deriveProcessingFeePct fall back rather than charging a guest a figure
+// nobody can have meant. The import layer blocks it long before here.
+function feePctFromPercent(raw) {
+  const n = Number(String(raw).replace("%", "").trim());
+  if (!Number.isFinite(n) || n < 0 || n > 100) return null;
+  return Math.round((n / 100) * 10000) / 10000;
+}
+
 function pctToFraction(raw) {
   const n = Number(String(raw).replace("%", "").trim());
   if (!Number.isFinite(n)) return null;
@@ -126,6 +143,11 @@ const FIELD_MAP = {
   wlocale: { tenantField: "locale" },
   wmanager: { tenantField: "managerName" },
   wowner_revenue_split: { tenantField: "ownerPct", transform: pctToFraction },
+  // The account's own processing-fee rate. Set here, it WINS over
+  // deriveProcessingFeePct, which already stands aside for an explicit value
+  // (policy.js) -- so the derivation stays what it always was: the fallback for
+  // an account that has not stated one.
+  wprocessing_fee_pct: { tenantField: "processingFeePct", transform: feePctFromPercent },
   wpaypal_client_id: { tenantField: "paypalClientId" },
   // Read by payment.js to verify PayPal webhook signatures -- without it
   // every webhook fails verification.

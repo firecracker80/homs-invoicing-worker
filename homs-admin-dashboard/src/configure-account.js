@@ -45,6 +45,7 @@ const blank = (v) => v === null || v === undefined || String(v).trim() === "";
 export const SETTINGS_SOURCES = {
   wbrand_name: { source: "request", note: "the brand name you are configuring this account as" },
   wcurrency: { source: "workbook", note: "Currency column on the Properties sheet" },
+  wprocessing_fee_pct: { source: "workbook", note: "Processing Fee % column on the Properties sheet" },
   wcancellation_policy: { source: "workbook", note: "Cancellation Policy column on the Properties sheet" },
   wproperty_owner: { source: "quiz", note: "not wired yet -- the survey has no submissions" },
   wmanager: { source: "quiz", note: "not wired yet -- the survey has no submissions" },
@@ -81,6 +82,7 @@ export function settingsFrom(intake, { brandName = null, extra = {} } = {}) {
 
   take("wbrand_name", brandName, "request");
   take("wcurrency", account.currency, "workbook");
+  take("wprocessing_fee_pct", account.processingFeePct, "workbook");
   // The expanded sentence, not the label: "Moderate" is for people, and the
   // Worker parses either, but storing the sentence keeps the account readable
   // without a lookup table.

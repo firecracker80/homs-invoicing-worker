@@ -314,6 +314,20 @@ export function repriceFromInvoice(snapshot, tenant, nativeItems) {
     snapshot.charges.addOnDetail = addOnItems.map((i) => ({ name: String(i.name || "").trim(), amount: lineTotal(i) }));
   }
   snapshot.charges.processingFee = processingFee;
+  // Pin the RATE, not just the amount (2026-12-08).
+  //
+  // processingFeePctFor reads snapshot.charges.feePct first, and policy.js
+  // advertises that as "the rate pinned when the booking was priced... always
+  // wins, so repricing an old booking never re-rates it at today's". Only
+  // booking-composer.js ever wrote it -- the paypal_url path. The ENRICH path,
+  // which is every live account, never did, so the guarantee did not hold
+  // where it counts: change an account's processingFeePct and every unpaid
+  // booking silently re-rated at invoice time.
+  //
+  // This is the moment an enrich booking is first priced, so this is where its
+  // rate is fixed. Found while deciding whether the fee could be an
+  // owner-settable figure; it has to be pinned before it can be.
+  snapshot.charges.feePct = feePct;
   snapshot.charges.grandTotal = round2(nativeSubtotal + processingFee + deposit.totalDeposit);
   snapshot.charges.amountsSource = "ghl_invoice";
   // The Worker's own engine first -- it is the only one that produces blocks,
@@ -786,6 +800,11 @@ export async function updateInvoiceForReschedule(
   // gateway cut and no exchange loss have been incurred, so there is nothing to
   // protect and the fee recomputes freely. An EXTENSION is unaffected either
   // way: the computed fee is the larger one, so the max() returns it.
+  // Backfill for a booking priced before the pin above existed, so it stops
+  // drifting from here on. ??= never overwrites a rate already pinned, which
+  // is the entire point of the pin.
+  if (snapshot.charges) snapshot.charges.feePct ??= feePct;
+
   const feeAlreadyCharged = round2(snapshot.charges?.processingFee || 0);
   const feeIsSunk = Boolean(snapshot.settled) && feeAlreadyCharged > 0;
   const processingFee = feeIsSunk ? Math.max(computedFee, feeAlreadyCharged) : computedFee;

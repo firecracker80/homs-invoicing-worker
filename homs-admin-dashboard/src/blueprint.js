@@ -31,6 +31,7 @@ export const BLUEPRINT = [
   { slug: "wmanager", name: "WManager", policy: "input", label: "Manager" },
   { slug: "wlocale", name: "WLocale", policy: "input", label: "Locale (es-ES / en-US)" },
   { slug: "wcurrency", name: "WCurrency", policy: "input", label: "Currency" },
+  { slug: "wprocessing_fee_pct", name: "WProcessing Fee Pct", policy: "input", label: "Processing fee %" },
   { slug: "wcleaning_fee", name: "WCleaning Fee", policy: "input", label: "Cleaning fee" },
   { slug: "wowner_revenue_split", name: "WOwner Revenue Split", policy: "input", label: "Owner revenue split" },
 
