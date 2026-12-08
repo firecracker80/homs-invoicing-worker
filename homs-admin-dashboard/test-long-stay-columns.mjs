@@ -26,10 +26,10 @@ const LF = String.fromCharCode(10);
 const DAY = 86400000;
 const ANCHOR = Date.parse("2026-07-10T19:00:00.000Z");
 
-// The five long-stay columns, in free columns of the fixture sheet.
+// The six long-stay columns, in free columns of the fixture sheet.
 const LS = { I: "Long Stays Accepted", J: "Long Stay From (nights)",
   K: "Free Cancellation Window (days)", L: "Keep % Inside Window",
-  M: "Notice After Check-In (nights)" };
+  M: "Notice After Check-In (nights)", P: "Grace Hours (long stays)" };
 const HEAD = { ...HEADERS, ...LS };
 
 const bookWith = (rows) => book(rows).constructor === Promise ? null : book(rows);
@@ -61,6 +61,21 @@ const priceAt = (sentence, days, nights = 60) => {
     securityDeposit: { total: 0 }, payout: { ownerPct: 0.8, cleaningFeeTo: "manager" },
   };
   return calcCancellation(snap, ANCHOR + days * DAY, { cancellationPolicy: parseCancellationPolicy(sentence) }, null);
+};
+
+// A 60-night, $6,000 booking CONFIRMED `bookedDaysBefore` days before check-in
+// and cancelled `hoursAfter` hours later. Grace is measured from confirmation,
+// so a grace case needs both moments, not just a distance from check-in.
+const priceBooked = (sentence, bookedDaysBefore, hoursAfter, nights = 60) => {
+  const bookedMs = ANCHOR - bookedDaysBefore * DAY;
+  const snap = {
+    bookingId: "BK", createdAt: new Date(bookedMs).toISOString(),
+    stay: { checkIn: "2026-07-10", nights, nightlyRate: 100, nightsAtBooking: nights },
+    charges: { rentTotal: nights * 100, cleaningFee: 0, processingFee: 0 },
+    securityDeposit: { total: 0 }, payout: { ownerPct: 0.8, cleaningFeeTo: "manager" },
+  };
+  return calcCancellation(snap, bookedMs + hoursAfter * 3600000,
+    { cancellationPolicy: parseCancellationPolicy(sentence) }, null);
 };
 
 // ---- 1. a fully answered sheet composes a sentence the Worker reads -----
@@ -148,7 +163,8 @@ const priceAt = (sentence, days, nights = 60) => {
   const { settings, disagreements } = await settingsFor({ I: "Yes", L: 20 });
   const d = find(disagreements, "longStayBand", "defaulted");
   assert.ok(d, "the defaults used are reported");
-  assert.deepStrictEqual(d.fields.sort(), ["longStayFreeWindow", "longStayFrom", "longStayNotice"]);
+  assert.deepStrictEqual(d.fields.sort(),
+    ["longStayFreeWindow", "longStayFrom", "longStayGrace", "longStayNotice"]);
   assert.ok(settings.longStayBand.includes("28n+"), "28 nights, Yari's figure");
   assert.deepStrictEqual(parseCancellationPolicy(settings.cancellationPolicy).unparsed, []);
   console.log("6) Blank figures are defaulted AND reported, never silently filled");
@@ -174,14 +190,15 @@ const priceAt = (sentence, days, nights = 60) => {
 }
 
 // ---- 9. an OLD workbook with none of these columns is untouched -------
-// Every workbook ever submitted lacks all five. None of them may start
-// reporting five missing columns, or the one that matters gets buried.
+// Every workbook ever submitted lacks all six. None of them may start
+// reporting six missing columns, or the one that matters gets buried.
 {
   const { settings, disagreements } = await settingsFor({});
   assert.ok(!settings.longStayBand);
   assert.strictEqual(settings.cancellationPolicy, CANCELLATION_PRESETS.moderate,
     "behaves exactly as it did before the columns existed");
-  for (const f of ["longStays", "longStayFrom", "longStayFreeWindow", "longStayKeepPct", "longStayNotice"]) {
+  for (const f of ["longStays", "longStayFrom", "longStayFreeWindow", "longStayKeepPct",
+                   "longStayNotice", "longStayGrace"]) {
     assert.ok(!find(disagreements, f, "missing"), f + " is optional and silent when absent");
   }
   assert.ok(!find(disagreements, "cancellationPolicy", "missing"),
@@ -218,8 +235,89 @@ const priceAt = (sentence, days, nights = 60) => {
   for (const name of Object.values(LS)) {
     assert.ok(!unknown.includes(name), name + " is a known column, not flagged as a stray");
   }
-  console.log("11) The five columns are recognised, not reported as unknown headers");
+  console.log("11) The six columns are recognised, not reported as unknown headers");
+}
+
+// ---- 12. the owner's OWN grace figure is used, not Yari's default -----
+{
+  const { settings, disagreements } = await settingsFor({ I: "Yes", J: 28, K: 30, L: 20, M: 30, P: 72 });
+  const parsed = parseCancellationPolicy(settings.cancellationPolicy);
+  assert.strictEqual(parsed.bands.longterm.grace.withinHoursOfBooking, 72,
+    "the owner asked for 72 hours and got 72");
+  assert.deepStrictEqual(parsed.unparsed, []);
+  assert.ok(!find(disagreements, "longStayBand", "defaulted"),
+    "nothing was defaulted, so nothing is reported as defaulted");
+  console.log("12) The owner's own grace figure is used, not the 48h default");
+}
+
+// ---- 13. grace 0 means DECLINED, and does not fall back to 24h --------
+// The bug this column fixes, measured 2026-12-08: graceOf rejected 0 as if it
+// were blank, so a band with "grace 0h" carried no grace of its own and
+// inherited the SHORT-stay sentence's 24h -- handing the owner a grace window
+// they had just declined. A 0 has to price differently from a blank or the
+// column is decoration.
+{
+  const declined = await settingsFor({ I: "Yes", J: 28, K: 30, L: 20, M: 30, P: 0 });
+  const dflt     = await settingsFor({ I: "Yes", J: 28, K: 30, L: 20, M: 30 });
+
+  const parsed = parseCancellationPolicy(declined.settings.cancellationPolicy);
+  assert.strictEqual(parsed.bands.longterm.grace.withinHoursOfBooking, 0,
+    "0 survives parsing as a real figure, not as null");
+  assert.deepStrictEqual(parsed.unparsed, []);
+  assert.ok(declined.settings.cancellationPolicy.includes("grace 24h/7d"),
+    "the SHORT-stay grace is still 24h in the same sentence, which is what 0 must not inherit");
+
+  // Booked 20 days out, cancelled 10 hours later: inside any 24h or 48h grace,
+  // and inside the 30-day window if no grace applies.
+  assert.strictEqual(priceBooked(dflt.settings.cancellationPolicy, 20, 10).charge, 0,
+    "48h default: 10 hours after booking is free");
+  assert.strictEqual(priceBooked(declined.settings.cancellationPolicy, 20, 10).charge, 1200,
+    "0h declined: the same cancellation is priced by the band, 20% of 6000");
+  console.log("13) A grace of 0 is a declined window, not a blank, and never inherits the 24h");
+}
+
+// ---- 14. a kept share of 0 is an ANSWER, not a blank -----------------
+// Same defect, other field: numOrNull read 0 as blank, so an owner stating
+// "inside the window we keep nothing" hit the blocker that says they never
+// stated a share at all. A generous policy was unreachable.
+{
+  const { settings, disagreements } = await settingsFor({ I: "Yes", J: 28, K: 30, L: 0, M: 30 });
+  assert.deepStrictEqual(disagreements.filter((d) => d.kind === "blocker"), [],
+    "0% is stated, so the no-share blocker must not fire");
+  assert.ok(settings.longStayBand, "a band is composed: " + settings.longStayBand);
+  const s = settings.cancellationPolicy;
+  assert.deepStrictEqual(parseCancellationPolicy(s).unparsed, []);
+  assert.strictEqual(priceAt(s, -29).charge, 0, "29 days out: nothing kept, as stated");
+  assert.strictEqual(priceAt(s, 5).charge, 3500, "but the notice rule after check-in still applies");
+  console.log("14) A kept share of 0 is honoured as a real answer, not read as unstated");
+}
+
+// ---- 15. the composed band states only what actually runs ------------
+// Measured 2026-12-08: in a windowed part the `spent+` token is inert -- the
+// penalty matcher is anchored, so "30d spent+20%" and "30d 20%" parse to the
+// same ordinary tier. Composing the token stated a formula that was not
+// running. Pinned here because the tempting "fix" -- letting the matcher take a
+// leading window -- would route the band through bandTier's penalty branch,
+// which ignores hoursUntil and would charge 20% on a cancellation a year out,
+// deleting the free window from every long-stay account.
+{
+  const { settings } = await settingsFor({ I: "Yes", J: 28, K: 30, L: 20, M: 30 });
+  assert.ok(!settings.longStayBand.includes("spent"),
+    "no inert token in the composed sentence: " + settings.longStayBand);
+
+  const windowed = parseCancellationPolicy("longterm 28n+: 30d 20%, notice 30n").bands.longterm;
+  const tokened  = parseCancellationPolicy("longterm 28n+: 30d spent+20%, notice 30n").bands.longterm;
+  assert.deepStrictEqual(windowed.tiers, tokened.tiers, "identical parse, so the token added nothing");
+  assert.strictEqual(windowed.penalty, null);
+  assert.strictEqual(tokened.penalty, null, "the token never reached the penalty matcher");
+
+  // The capability is intact for an account that genuinely wants one formula
+  // at every distance: unwindowed, it still parses as a penalty.
+  const bare = parseCancellationPolicy("longterm 28n+: spent+20%, notice 30n").bands.longterm;
+  assert.ok(bare.penalty, "an unwindowed spent+20% is still a penalty");
+  assert.strictEqual(bare.penalty.remainderPct, 0.2);
+  console.log("15) The composed band carries no inert token, and the penalty form still works");
 }
 
 console.log(LF + "PASS " + String.fromCharCode(8212) +
-  " a client fills five cells and gets a policy the Worker parses, prices, and cannot read as a 100% charge.");
+  " a client fills six cells and gets a policy the Worker parses, prices, and cannot read as a 100% charge.");

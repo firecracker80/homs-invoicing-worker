@@ -63,32 +63,67 @@ export const ACCOUNT_COLUMNS = {
   longStayFreeWindow: "Free Cancellation Window (days)",
   longStayKeepPct: "Keep % Inside Window",
   longStayNotice: "Notice After Check-In (nights)",
+  longStayGrace: "Grace Hours (long stays)",
 };
 
 // Columns an existing workbook will not have. Absent is normal and silent for
-// these -- the loop below reports a MISSING column, and five new "missing"
+// these -- the loop below reports a MISSING column, and six new "missing"
 // rows on every workbook ever submitted would bury the one that matters
 // (Cancellation Policy, which is required and guarded in the Worker).
 const OPTIONAL_ACCOUNT_COLUMNS = new Set([
   "longStays", "longStayFrom", "longStayFreeWindow", "longStayKeepPct", "longStayNotice",
+  "longStayGrace",
 ]);
 
 // Yari's own figures, 2026-12-04, used when a client says yes to long stays
 // and leaves a number blank. Each one is a CLIENT decision, so a blank is
 // reported as defaulted rather than silently filled.
-const LONG_STAY_DEFAULTS = { from: 28, freeWindow: 30, notice: 30 };
+const LONG_STAY_DEFAULTS = { from: 28, freeWindow: 30, notice: 30, graceHours: 48 };
 
 // 48 hours to undo a long booking outright, against 24 on a short one -- Yari:
-// "24 hrs is kinda tight" on a commitment that size. Not a column: she stated
-// it as the policy, and every knob offered to a client is one more thing that
-// can be filled in wrongly.
-const LONG_STAY_GRACE = "grace 48h/7d";
+// "24 hrs is kinda tight" on a commitment that size.
+//
+// A COLUMN as of 2026-12-08, defaulted to her 48. It was a constant, which put
+// it on the wrong side of the rule the product runs on ("HOMS Doesn't Set
+// Policy", 2026-12-04): a grace window only changes the owner's own terms and
+// cannot break a calculation, a sync or a workflow, so the owner owns it.
+// Blank still means 48 and is reported as defaulted, so no client has to fill
+// it in to get a sane result.
+//
+// The /7d half is NOT offered. It is the condition under which a grace window
+// applies at all -- the booking has to be made at least 7 days before check-in
+// -- not a term the owner is stating, and every knob offered to a client is one
+// more thing that can be filled in wrongly.
+const LONG_STAY_GRACE_LEAD_DAYS = 7;
+const longStayGraceOf = (hours) => "grace " + hours + "h/" + LONG_STAY_GRACE_LEAD_DAYS + "d";
 
 const yesish = (v) => /^(y|yes|s|si|sí|true|1|x)$/i.test(String(v ?? "").trim());
 const noish = (v) => /^(n|no|false|0)$/i.test(String(v ?? "").trim());
 const numOrNull = (v) => {
   const n = Number(String(v ?? "").replace(/[^0-9.]/g, ""));
   return Number.isFinite(n) && n > 0 ? n : null;
+};
+
+// Same, but zero is an ANSWER rather than a blank.
+//
+// numOrNull cannot tell "0" from "", which is fine for a night threshold or a
+// notice period -- neither means anything at zero. It is wrong for the two
+// figures where zero is a real term an owner may want:
+//
+//   Keep %       0 = "inside the free window we keep nothing" -- a generous
+//                policy, and numOrNull turned it into the blocker that says
+//                the client never stated a share at all.
+//   Grace hours  0 = "no grace window on long stays". Read as blank, that
+//                silently handed the owner 48 hours of free cancellation
+//                they had just declined.
+//
+// Both are the same defect as the constant above: HOMS deciding a term the
+// owner had already decided.
+const numOrNullZeroOk = (v) => {
+  const raw = String(v ?? "").trim();
+  if (!raw) return null;
+  const n = Number(raw.replace(/[^0-9.]/g, ""));
+  return Number.isFinite(n) && n >= 0 ? n : null;
 };
 
 // Airbnb's five standard policies, in the sentence the Worker's
@@ -323,13 +358,15 @@ export function accountSettingsFrom(sheet, rows) {
   } else if (wantsLongStays) {
     const from = numOrNull(settings.longStayFrom);
     const freeWindow = numOrNull(settings.longStayFreeWindow);
-    const keepPct = numOrNull(settings.longStayKeepPct);
+    const keepPct = numOrNullZeroOk(settings.longStayKeepPct);
     const notice = numOrNull(settings.longStayNotice);
+    const graceHours = numOrNullZeroOk(settings.longStayGrace);
     const defaulted = [];
 
     const nFrom = from ?? (defaulted.push("longStayFrom"), LONG_STAY_DEFAULTS.from);
     const nWindow = freeWindow ?? (defaulted.push("longStayFreeWindow"), LONG_STAY_DEFAULTS.freeWindow);
     const nNotice = notice ?? (defaulted.push("longStayNotice"), LONG_STAY_DEFAULTS.notice);
+    const nGrace = graceHours ?? (defaulted.push("longStayGrace"), LONG_STAY_DEFAULTS.graceHours);
 
     if (keepPct === null) {
       // THE one figure with no default anywhere in the system, by Yari's
@@ -360,8 +397,12 @@ export function accountSettingsFrom(sheet, rows) {
             + "stay. State the nights of notice required once a long stay has begun.",
         });
       } else {
-        const band = "longterm " + nFrom + "n+: " + LONG_STAY_GRACE
-          + ", " + nWindow + "d spent+" + keepPct + "%"
+        // "30d 20%", not "30d spent+20%". Measured 2026-12-08: the `spent+`
+        // token is inert in a windowed part (policy.js documents why, and why
+        // making it work would delete the free window), so composing it stated
+        // a formula that was not running. Same parse, honest string.
+        const band = "longterm " + nFrom + "n+: " + longStayGraceOf(nGrace)
+          + ", " + nWindow + "d " + keepPct + "%"
           + ", notice " + nNotice + "n";
         settings.longStayBand = band;
         settings.cancellationPolicy = settings.cancellationPolicy

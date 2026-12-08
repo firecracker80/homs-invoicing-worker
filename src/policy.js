@@ -67,10 +67,14 @@ export function nativeCancellationPolicy(tenant) {
 
 // A grace window only counts if both halves are real numbers -- a half-written
 // one would hand back a full refund on a booking that should be charged.
+// Zero is an ANSWER, not a missing value (2026-12-08). An owner who states a
+// 0-hour grace window on long stays has DECLINED one; returning null here made
+// the band fall back to the sentence's 24h instead, handing them a grace period
+// they had just turned down. A negative or unreadable figure is still nothing.
 function graceOf(g) {
   const within = Number(g?.withinHoursOfBooking);
   const lead = Number(g?.minHoursBeforeCheckIn);
-  if (!Number.isFinite(within) || within <= 0) return null;
+  if (!Number.isFinite(within) || within < 0) return null;
   return { withinHoursOfBooking: within, minHoursBeforeCheckIn: Number.isFinite(lead) && lead > 0 ? lead : 0 };
 }
 
@@ -210,6 +214,24 @@ export const AIRBNB_POLICIES = {
 // spent are zero and it collapses to "penalty% of the whole rent" on its own.
 //
 //   spent+20%   keep the nights spent, plus 20% of what is left
+//
+// WARNING, measured 2026-12-08: in the windowed form above -- "30d spent+20%"
+// -- the `spent+` token is INERT. The penalty matcher is anchored (^spent...$),
+// so a part carrying a window never reaches it; the part falls through to the
+// generic matcher and becomes an ordinary tier, {underHours: 720, chargePct:
+// 0.20}. "30d spent+20%" and "30d 20%" parse identically.
+//
+// That tier is what actually implements the shape Yari described: free outside
+// 30 days, 20% inside it. Do NOT "fix" the matcher to accept a leading window.
+// bandTier's `if (band.penalty)` returns WITHOUT consulting hoursUntil, so a
+// parsed penalty prices 20% at any distance from check-in -- including a
+// cancellation a year out, which is the opposite of "free outside 30 days".
+// Making the token work would silently delete the free window from every
+// long-stay account.
+//
+// An unwindowed "spent+20%" on its own still parses as a penalty and still
+// behaves that way, by design: an account that genuinely wants one formula at
+// every distance states it without a window.
 const BAND_LINE = /^\s*(longterm)\s+(\d+)\s*(?:-\s*(\d+)\s*)?n\s*(\+)?\s*:\s*(.+)$/i;
 
 function parseBandLine(line) {
