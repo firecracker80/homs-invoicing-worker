@@ -370,7 +370,7 @@ const namesListing = (lineName, propertyCode) => {
 // with a cleaning fee of 0 everywhere else too (booking-composer, and
 // repriceFromInvoice on the single-listing path), because a deposit is sized
 // against the stay rather than against the fees on it.
-function applyFees(children, cleaning, addOns, tenant) {
+export function applyFees(children, cleaning, addOns, tenant) {
   children.forEach((child, index) => {
     const cleaningAmt = cleaning.perListing?.[index] ?? 0;
     const addOnAmt = addOns.perListing?.[index] ?? 0;
@@ -396,6 +396,14 @@ function applyFees(children, cleaning, addOns, tenant) {
     const feePct = processingFeePctFor(tenant, child);
     const charged = round2(child.charges.rentTotal + cleaningAmt + addOnAmt);
     child.charges.processingFee = round2(feePct * (charged + deposit));
+    // Pin the RATE on the child too (2026-12-08). repriceFromInvoice pins it
+    // for a single-listing booking; without the same line here a child
+    // snapshot re-rates at today's figure every time it is rebuilt, which is
+    // the exact bug that was just closed on the parent path. Latent rather
+    // than live -- multilisting is not enabled (Yari, 2026-12-02) -- but
+    // leaving the twin of a fixed bug in the sibling path is how it comes
+    // back. ??= never overwrites a rate already pinned.
+    child.charges.feePct ??= feePct;
     child.charges.grandTotal = round2(charged + child.charges.processingFee + deposit);
   });
 }
