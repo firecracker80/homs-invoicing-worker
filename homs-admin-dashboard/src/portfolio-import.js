@@ -25,8 +25,13 @@ export const MAX_ROWS = 500;
 // dropped silently.
 const FIELD_MAP = {
   "Listing Name": { key: "property_name" },
-  "Status": { key: "status", option: { active: "active", seasonal: "seasonal", inactive: "inactive" } },
-  "Property Type": { key: "property_type", option: { apartment: "apartment", villa: "villa", house: "house", room: "room", other: "other" } },
+  "Status": { key: "status", option: { active: "active", seasonal: "seasonal", inactive: "inactive",
+    activa: "active", activo: "active", temporada: "seasonal", estacional: "seasonal",
+    inactiva: "inactive", inactivo: "inactive" } },
+  "Property Type": { key: "property_type", option: { apartment: "apartment", villa: "villa",
+    house: "house", room: "room", other: "other",
+    apartamento: "apartment", apto: "apartment", casa: "house", habitacion: "room",
+    cuarto: "room", otro: "other", otra: "other" } },
   "Full Address": { key: "address" },
   "Max Occupancy": { key: "max_occupancy", number: true },
   "Bedrooms / Bed Configuration": { key: "bedrooms", number: true, leadingNumber: true },
@@ -101,6 +106,7 @@ const LONG_STAY_DEFAULTS = { from: 28, freeWindow: 30, notice: 30, graceHours: 4
 const LONG_STAY_GRACE_LEAD_DAYS = 7;
 const longStayGraceOf = (hours) => "grace " + hours + "h/" + LONG_STAY_GRACE_LEAD_DAYS + "d";
 
+const BOOKING_UNIT_ALIASES = { noche: "day", dia: "day", night: "day", hora: "hour", semana: "week", mes: "month" };
 const yesish = (v) => /^(y|yes|s|si|sí|true|1|x)$/i.test(String(v ?? "").trim());
 const noish = (v) => /^(n|no|false|0)$/i.test(String(v ?? "").trim());
 const numOrNull = (v) => {
@@ -167,6 +173,90 @@ export const CANCELLATION_PRESETS = {
 
 const norm = (s) => String(s ?? "").trim().toLowerCase();
 
+// ---- Workbook language ----------------------------------------------------
+//
+// A client fills this workbook in their own language. Every rule below matches
+// header text EXACTLY (`v["Base Price"]`, `headerNames.includes("Listing
+// Name")`), so rather than teach each rule two vocabularies, the sheet is
+// canonicalised to the English names at the boundary and everything downstream
+// stays single-vocabulary.
+//
+// This is the same move POLICY_NAME_ALIASES already makes for policy VALUES,
+// for the same reason: a client answering correctly in their own language must
+// not land in needs_review. Measured 2026-12-08 -- the Spanish intake failed at
+// `no_properties_sheet` (the regex wanted "propert", the sheet said
+// "Propiedades") and then at `no_listing_name_column`, so not one cell of a
+// correctly-filled Spanish workbook reached the importer.
+//
+// Accents are stripped, so "Direccion" and "Dirección" are the same key.
+const normHeader = (s) => String(s ?? "").normalize("NFD").replace(/[̀-ͯ]/g, "")
+  .toLowerCase().replace(/\s+/g, " ").trim();
+
+export const HEADER_ALIASES = {
+  // per-listing, mapped to object fields
+  "nombre de la propiedad": "Listing Name",
+  "estado": "Status",
+  "tipo": "Property Type",
+  "tipo de propiedad": "Property Type",
+  "direccion": "Full Address",
+  "direccion completa": "Full Address",
+  "capacidad maxima": "Max Occupancy",
+  "habitaciones": "Bedrooms / Bed Configuration",
+  "habitaciones / configuracion de camas": "Bedrooms / Bed Configuration",
+  "banos": "Bathrooms",
+  "tarifa por noche": "Base Price",
+  "precio base": "Base Price",
+  "tarifa de limpieza": "Cleaning Fee",
+  "tarifa por mascota": "Pet Fee",
+  // per-listing, recorded for the human
+  "barrio / zona": "Neighborhood / Zone",
+  "zona": "Neighborhood / Zone",
+  "metros cuadrados (opcional)": "Square Footage / Meters (optional)",
+  "descripcion": "Description",
+  "que la distingue": "Distinguishing Feature",
+  "huesped ideal": "Target Guest",
+  "comodidades (separadas por comas)": "Amenities (comma-separated)",
+  "unidad de reserva": "Booking Unit",
+  "deposito de seguridad": "Security Deposit",
+  "hora de check-in": "Check-in Time",
+  "hora de check-out": "Check-out Time",
+  "reglas de la casa": "House Rules",
+  "plataforma(s) de calendario": "Calendar Platform(s)",
+  "enlaces de calendario (.ics)": "Calendar Export Links (.ics)",
+  "carpeta de fotos": "Photos Folder Link",
+  // account-level
+  "moneda": "Currency",
+  "politica de cancelacion": "Cancellation Policy",
+  "cargo por procesamiento %": "Processing Fee %",
+  "acepta estancias largas": "Long Stays Accepted",
+  "estancia larga desde (noches)": "Long Stay From (nights)",
+  "ventana de cancelacion gratuita (dias)": "Free Cancellation Window (days)",
+  "% retenido dentro de la ventana": "Keep % Inside Window",
+  "aviso tras el check-in (noches)": "Notice After Check-In (nights)",
+  "horas de gracia (estancias largas)": "Grace Hours (long stays)",
+};
+
+/** The canonical English header for a header cell written in any supported language. */
+export function canonicalHeader(name) {
+  return HEADER_ALIASES[normHeader(name)] ?? name;
+}
+
+/**
+ * rowsByHeader, with every header cell and record key renamed to its canonical
+ * English form. Idempotent: an English workbook passes through untouched, which
+ * is what makes it safe to apply at all three read sites.
+ */
+function canonicalRows(sheet) {
+  const { headers, records } = rowsByHeader(sheet);
+  const canonHeaders = {};
+  for (const [col, name] of Object.entries(headers)) canonHeaders[col] = canonicalHeader(name);
+  const canonRecords = records.map((rec) => ({
+    rowNumber: rec.rowNumber,
+    values: Object.fromEntries(Object.entries(rec.values).map(([k, v]) => [canonicalHeader(k), v])),
+  }));
+  return { headers: canonHeaders, records: canonRecords };
+}
+
 // Mirrored from the Worker's src/policy.js, and pinned byte-for-byte against it
 // by test-portfolio-import.mjs. Duplicated rather than imported because this
 // file is bundled for a different runtime -- but a copy that can drift is worse
@@ -215,7 +305,7 @@ const leadingNumber = (v) => {
 // The shipped template's example row. It is the first data row and looks exactly
 // like a real one, so it is detected and unticked rather than imported as a
 // property called "Arpel 07" into every new client's account.
-const PLACEHOLDER = /xxxx|e\.g\.|lorem/i;
+const PLACEHOLDER = /xxxx|e\.g\.|lorem|ejemplo/i;
 function looksLikeExampleRow(values, isFirstDataRow) {
   const hasPlaceholder = Object.values(values).some((v) => PLACEHOLDER.test(String(v)));
   return hasPlaceholder && isFirstDataRow;
@@ -223,7 +313,7 @@ function looksLikeExampleRow(values, isFirstDataRow) {
 
 /** Pure: workbook sheets in, draft rows + account settings + warnings out. */
 export function mapPropertiesSheet(sheet, { existingNames = [] } = {}) {
-  const { headers, records } = rowsByHeader(sheet);
+  const { headers, records } = canonicalRows(sheet);
   const headerNames = Object.values(headers);
   if (!headerNames.includes("Listing Name")) {
     return { error: "no_listing_name_column", headers: headerNames };
@@ -244,7 +334,9 @@ export function mapPropertiesSheet(sheet, { existingNames = [] } = {}) {
       if (raw === undefined || raw === "") continue;
       let value;
       if (rule.option) {
-        value = rule.option[norm(raw)];
+        // normHeader, not norm: it strips accents, so "Habitación" and
+        // "Habitacion" are one key. An English value is unaffected.
+        value = rule.option[normHeader(raw)];
         if (!value) { issues.push(`unknown_${rule.key}`); continue; }
       } else if (rule.leadingNumber) {
         value = leadingNumber(raw);
@@ -265,7 +357,7 @@ export function mapPropertiesSheet(sheet, { existingNames = [] } = {}) {
     if (properties.base_nightly_rate === undefined) issues.push("no_base_price");
 
     // Priced per week or month, but the object's field is a nightly rate.
-    const unit = norm(v["Booking Unit"]);
+    const unit = BOOKING_UNIT_ALIASES[normHeader(v["Booking Unit"])] ?? norm(v["Booking Unit"]);
     if (unit && unit !== "day") issues.push("not_priced_per_night");
 
     if (name && known.has(norm(name))) issues.push("already_in_account");
@@ -305,7 +397,7 @@ export function mapPropertiesSheet(sheet, { existingNames = [] } = {}) {
  * in that account wrong.
  */
 export function accountSettingsFrom(sheet, rows) {
-  const { records } = rowsByHeader(sheet);
+  const { records } = canonicalRows(sheet);
   const real = records.filter((r) => {
     const row = rows.find((x) => x.rowNumber === r.rowNumber);
     return !row?.issues.includes("example_row");
@@ -474,7 +566,7 @@ export function accountSettingsFrom(sheet, rows) {
  * listing is transcription with nothing to look up and nothing to decide.
  */
 export function calendarChecklist(sheet, rows) {
-  const { records } = rowsByHeader(sheet);
+  const { records } = canonicalRows(sheet);
   const wanted = new Set(rows.filter((r) => r.include).map((r) => r.rowNumber));
   return records.filter((r) => wanted.has(r.rowNumber)).map((r) => {
     const detail = {};
@@ -493,7 +585,9 @@ export function calendarChecklist(sheet, rows) {
 
 export async function parsePortfolio(data, { existingNames = [] } = {}) {
   const wb = await readWorkbook(data);
-  const properties = wb.sheets.find((s) => /propert/i.test(s.name));
+  // "Propiedades" does not contain "propert" -- propi vs prope. That one letter
+  // is why a correctly-filled Spanish workbook returned no_properties_sheet.
+  const properties = wb.sheets.find((s) => /propert|propied/i.test(s.name));
   if (!properties) return { error: "no_properties_sheet", sheets: wb.sheets.map((s) => s.name) };
 
   const mapped = mapPropertiesSheet(properties, { existingNames });
