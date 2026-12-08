@@ -13,7 +13,7 @@
 // stay a manual step, so this produces a checklist for them instead of
 // pretending otherwise.
 
-import { createObjectRecord, fetchAllObjectRecords } from "./ghl.js";
+import { createObjectRecord, fetchAllObjectRecords, createService } from "./ghl.js";
 import { readWorkbook, rowsByHeader } from "./xlsx.js";
 
 export const PROPERTY_OBJECT = "custom_objects.properties";
@@ -622,80 +622,251 @@ export function calendarChecklist(sheet, rows) {
 // this service is a product. the service request is when a repair or
 // maintenance needs doing."
 //
-// So these must NEVER be written to custom_objects.service_requests, which is
-// the operational object -- a repair or maintenance job raised against a
-// property. Two different nouns that happen to share a word. They are separate
-// objects and the import keeps them separate.
+// Two different nouns that happen to share a word. A Service Request is
+// operational -- a repair raised against a property -- and lives in
+// custom_objects.service_requests. Nothing here may ever be written there.
 //
-// WHAT THIS DOES NOT DO: change any pricing. The Worker never reads a
-// catalogue. pairAddOns (multi-listing.js) identifies an add-on NEGATIVELY --
-// any invoice line that is not a listing line, a cleaning fee or a
-// pass-through. So a price imported here teaches the Worker nothing; it is the
-// manager's record of what is on offer, and what the booking surface shows.
-// Per Yari 2026-11-30 a service or experience is sold through its own GHL
-// calendar with "collect payment" switched on, and this import does not create
-// that calendar -- the same limit the rental listings have.
+// WHERE THEY DO GO. Yari, 2026-12-08: services and experiences "don't need
+// objects as they will constantly change over time. however since the api can
+// see service calendars, it can create them as well. and we would be reusing
+// the service calendar to create experiences. so the categories would be
+// service and experience (en/es). that will create the distinction and
+// separate booking pages."
+//
+// So: GHL's native service catalog, one entry per row, and the SERVICE
+// CATEGORY carries the service-vs-experience distinction. No custom object is
+// created, which is the point -- a catalogue that changes weekly should not
+// need a schema migration to change.
+//
+// Verified live on DEMO-HOMS 2026-12-08: this is already how it works there.
+// Five services across exactly two categories, "Servicios" (3) and
+// "Experiencias" (2), and one of them is literally refrigerator stocking
+// ("Imprescindibles Para la Nevera", $75, 1 hour).
+//
+// WHAT THIS DOES NOT DO: change any pricing the Worker computes. The Worker
+// never reads a catalogue. pairAddOns (multi-listing.js) identifies an add-on
+// NEGATIVELY -- any invoice line that is not a listing line, a cleaning fee or
+// a pass-through. A price imported here is what the guest is shown on the
+// booking page, not an input to invoice math.
 
-export const SERVICE_OBJECT = "custom_objects.service_items";
-export const EXPERIENCE_OBJECT = "custom_objects.experience_packages";
+export const SERVICE_CATALOG_PATH = "/calendars/services/catalog";
+
+// The two categories, by the names they carry in each language. Matched
+// case- and accent-insensitively against whatever the account actually has,
+// because the id differs per account and cannot be created from the API.
+export const CATALOG_KINDS = {
+  service: { names: ["servicios", "services", "servicio", "service"], en: "Services", es: "Servicios" },
+  experience: {
+    names: ["experiencias", "experiences", "experiencia", "experience"],
+    en: "Experiences", es: "Experiencias",
+  },
+};
+
+/**
+ * Finds the account's category id for a kind. Returns null rather than
+ * guessing: there is no create-category operation in the API, so a missing
+ * category is a real blocker that a human has to clear in the GHL UI, and
+ * silently filing experiences under "Servicios" would merge the two booking
+ * pages Yari is separating.
+ */
+export function resolveCategoryId(categories, kind) {
+  const want = CATALOG_KINDS[kind]?.names ?? [];
+  const hit = (categories ?? []).find((c) => want.includes(normHeader(c?.name)));
+  return hit?.id ?? null;
+}
 
 const STATUS_OPTION = {
   active: "active", inactive: "inactive",
   activa: "active", activo: "active", inactiva: "inactive", inactivo: "inactive",
 };
 
+// `native` says where a column lands on the service:
+//   a field name -> that field of the create-service-catalog body
+//   "detail"     -> appended to the guest-facing description, in prose
+//   "internal"   -> kept on the draft row and shown to the reviewer, never sent
+//
+// "detail" exists because Yari's own live records already work this way: the
+// Catamarán's capacity and inclusions are sentences in its description
+// ("Incluye 10 libras de carne... para 10 personas"), because the service
+// calendar has no field for either. Dropping those columns would lose what the
+// client typed; inventing fields for them would need the object we are not
+// building.
 const SERVICE_FIELD_MAP = {
-  "Service Name": { key: "service_name" },
-  "Status": { key: "status", option: STATUS_OPTION },
-  "Category": { key: "category", option: {
+  "Service Name": { key: "service_name", native: "name" },
+  "Status": { key: "status", option: STATUS_OPTION, native: "isPrivate" },
+  "Category": { key: "category", native: "internal", option: {
     housekeeping: "housekeeping", transportation: "transportation", concierge: "concierge",
     wellness: "wellness", "food & beverage": "food_beverage", other: "other",
     limpieza: "housekeeping", transporte: "transportation", conserjeria: "concierge",
     bienestar: "wellness", "comida y bebida": "food_beverage", otro: "other", otra: "other" } },
-  "Description": { key: "description" },
-  "Duration": { key: "duration" },
-  "Price": { key: "price", money: true },
-  "Price Unit": { key: "price_unit", option: {
+  "Description": { key: "description", native: "description" },
+  "Duration": { key: "duration", native: "serviceDuration" },
+  "Price": { key: "price", money: true, native: "payment" },
+  "Price Unit": { key: "price_unit", native: "detail", option: {
     "per session": "per_session", "per hour": "per_hour", flat: "flat", "per person": "per_person",
     "por sesion": "per_session", "por hora": "per_hour", fijo: "flat", fija: "flat",
     "por persona": "per_person" } },
-  "Add-Ons (optional, comma-separated)": { key: "add_ons" },
-  "Provider / Staff Assigned": { key: "provider" },
-  "Location": { key: "location", option: {
+  "Add-Ons (optional, comma-separated)": { key: "add_ons", native: "internal" },
+  "Provider / Staff Assigned": { key: "provider", native: "internal" },
+  "Location": { key: "location", native: "detail", option: {
     "on-site": "on_site", "off-site": "off_site", "guest's unit": "guest_unit",
     "specific address": "specific_address",
     "en el sitio": "on_site", "fuera del sitio": "off_site",
     "unidad del huesped": "guest_unit", "direccion especifica": "specific_address" } },
-  'Applies To (Property Names or "All")': { key: "applies_to" },
-  "Booking Notice Required": { key: "notice_required" },
-  "Photos Folder Link": { key: "photos_link" },
+  'Applies To (Property Names or "All")': { key: "applies_to", native: "internal" },
+  "Booking Notice Required": { key: "notice_required", native: "detail" },
+  "Photos Folder Link": { key: "photos_link", native: "coverImage" },
 };
 
 const EXPERIENCE_FIELD_MAP = {
-  "Experience Name": { key: "experience_name" },
-  "Status": { key: "status", option: STATUS_OPTION },
-  "Description": { key: "description" },
-  "Duration": { key: "duration" },
-  "Max Capacity": { key: "max_capacity", number: true },
-  "Min Participants": { key: "min_participants", number: true },
-  "Price": { key: "price", money: true },
-  "Price Unit": { key: "price_unit", option: {
+  "Experience Name": { key: "experience_name", native: "name" },
+  "Status": { key: "status", option: STATUS_OPTION, native: "isPrivate" },
+  "Description": { key: "description", native: "description" },
+  "Duration": { key: "duration", native: "serviceDuration" },
+  "Max Capacity": { key: "max_capacity", number: true, native: "detail" },
+  "Min Participants": { key: "min_participants", number: true, native: "detail" },
+  "Price": { key: "price", money: true, native: "payment" },
+  "Price Unit": { key: "price_unit", native: "detail", option: {
     "per person": "per_person", "per group": "per_group", flat: "flat",
     "por persona": "per_person", "por grupo": "per_group", fijo: "flat", fija: "flat" } },
-  "Add-Ons (optional, comma-separated)": { key: "add_ons" },
-  "Difficulty": { key: "difficulty", option: {
+  "Add-Ons (optional, comma-separated)": { key: "add_ons", native: "internal" },
+  "Difficulty": { key: "difficulty", native: "detail", option: {
     easy: "easy", moderate: "moderate", challenging: "challenging", "n/a": "na",
     facil: "easy", moderada: "moderate", moderado: "moderate",
     exigente: "challenging", dificil: "challenging" } },
-  "Season / Availability Window": { key: "season_window" },
-  "Meeting Point / Pickup Location": { key: "meeting_point" },
-  "What's Included": { key: "whats_included" },
-  'Applies To (Property Names or "N/A")': { key: "applies_to" },
-  "Photos Folder Link": { key: "photos_link" },
+  "Season / Availability Window": { key: "season_window", native: "detail" },
+  "Meeting Point / Pickup Location": { key: "meeting_point", native: "detail" },
+  "What's Included": { key: "whats_included", native: "detail" },
+  'Applies To (Property Names or "N/A")': { key: "applies_to", native: "internal" },
+  "Photos Folder Link": { key: "photos_link", native: "coverImage" },
 };
 
 // "All"/"Todas"/"N/A" mean the row is not pinned to a named listing.
 const APPLIES_TO_ANY = new Set(["all", "todas", "todos", "n/a", "na", "none", "ninguna", ""]);
+
+// GHL takes mins or hours and nothing else. "1 hour", "90 mins", "1 hora",
+// "45 minutos", a bare 2 -- all fine. "half day" is not, and is flagged rather
+// than guessed, because a wrong duration oversells the staff member's day.
+export function parseDuration(raw) {
+  if (raw === undefined || raw === null || raw === "") return null;
+  const s = normHeader(raw);
+  const n = num(s.replace(/[^0-9.,]/g, ""));
+  if (n === null || n <= 0) return null;
+  if (/^[0-9.,\s]+$/.test(s)) return { serviceDuration: n, serviceDurationUnit: "hours" };
+  if (/\b(min|mins|minute|minutes|minuto|minutos)\b/.test(s)) {
+    return { serviceDuration: n, serviceDurationUnit: "mins" };
+  }
+  if (/\b(h|hr|hrs|hour|hours|hora|horas)\b/.test(s)) {
+    return { serviceDuration: n, serviceDurationUnit: "hours" };
+  }
+  return null;
+}
+
+// Unique, URL-friendly, and stable for the same name. GHL rejects a duplicate
+// slug, so taken slugs get a numeric suffix -- never a silent overwrite of
+// someone else's service.
+export function slugify(name, taken = new Set()) {
+  const base = String(name ?? "").normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48)
+    || "service";
+  if (!taken.has(base)) return base;
+  for (let i = 2; i < 100; i += 1) {
+    const next = `${base}-${i}`;
+    if (!taken.has(next)) return next;
+  }
+  return `${base}-${Date.now()}`;
+}
+
+// The guest-facing sentences built from columns the service calendar has no
+// field for. Language follows the workbook, because this text is shown to the
+// CLIENT'S guests -- an English sentence appended to a Spanish description is
+// the mixed-language defect, not a fallback.
+const DETAIL_LABELS = {
+  en: {
+    capacity: (max, min) => min && max ? `For ${min}-${max} people.`
+      : max ? `For up to ${max} people.` : `Minimum ${min} people.`,
+    price_unit: { per_person: "Priced per person.", per_group: "Priced per group.",
+      per_session: "Priced per session.", per_hour: "Priced per hour.", flat: "Flat price." },
+    location: { on_site: "Takes place on the property.", off_site: "Takes place off the property.",
+      guest_unit: "Takes place in the guest's unit.", specific_address: "Takes place at a set address." },
+    difficulty: { easy: "Difficulty: easy.", moderate: "Difficulty: moderate.",
+      challenging: "Difficulty: challenging.", na: "" },
+    notice_required: (v) => `Book at least ${v} in advance.`,
+    season_window: (v) => `Available: ${v}.`,
+    meeting_point: (v) => `Meeting point: ${v}.`,
+    whats_included: (v) => `Includes: ${v}.`,
+  },
+  es: {
+    capacity: (max, min) => min && max ? `Para ${min}-${max} personas.`
+      : max ? `Para hasta ${max} personas.` : `Mínimo ${min} personas.`,
+    price_unit: { per_person: "Precio por persona.", per_group: "Precio por grupo.",
+      per_session: "Precio por sesión.", per_hour: "Precio por hora.", flat: "Precio fijo." },
+    location: { on_site: "Se realiza en la propiedad.", off_site: "Se realiza fuera de la propiedad.",
+      guest_unit: "Se realiza en la unidad del huésped.",
+      specific_address: "Se realiza en una dirección determinada." },
+    difficulty: { easy: "Dificultad: fácil.", moderate: "Dificultad: moderada.",
+      challenging: "Dificultad: exigente.", na: "" },
+    notice_required: (v) => `Reservar con ${v} de antelación.`,
+    season_window: (v) => `Disponible: ${v}.`,
+    meeting_point: (v) => `Punto de encuentro: ${v}.`,
+    whats_included: (v) => `Incluye: ${v}.`,
+  },
+};
+
+export function detailSentences(props, lang = "en") {
+  const L = DETAIL_LABELS[lang] ?? DETAIL_LABELS.en;
+  const out = [];
+  const { max_capacity: max, min_participants: min } = props;
+  if (max || min) out.push(L.capacity(max, min));
+  if (props.whats_included) out.push(L.whats_included(props.whats_included));
+  if (props.price_unit && L.price_unit[props.price_unit]) out.push(L.price_unit[props.price_unit]);
+  if (props.difficulty && L.difficulty[props.difficulty]) out.push(L.difficulty[props.difficulty]);
+  if (props.meeting_point) out.push(L.meeting_point(props.meeting_point));
+  if (props.location && L.location[props.location]) out.push(L.location[props.location]);
+  if (props.season_window) out.push(L.season_window(props.season_window));
+  if (props.notice_required) out.push(L.notice_required(props.notice_required));
+  return out.filter(Boolean);
+}
+
+/**
+ * One draft row -> one create-service-catalog body. Pure, so the reviewer can
+ * be shown exactly what will be sent before anything is sent.
+ *
+ * `staff` is required by GHL and must hold at least one id. We never invent
+ * one: no staff means the row is blocked, which is the service-calendar twin
+ * of the `422 No users found` an empty teamMembers array returns -- a calendar
+ * that looks healthy and accepts zero bookings.
+ */
+export function serviceBodyFrom(row, { categoryId, staffIds = [], lang = "en", taken = new Set() } = {}) {
+  const p = row.properties ?? {};
+  const name = p.service_name ?? p.experience_name;
+  const problems = [];
+  if (!name) problems.push("no_name");
+  if (!categoryId) problems.push("no_category");
+  if (!staffIds.length) problems.push("no_staff");
+
+  const duration = parseDuration(p.duration);
+  if (p.duration && !duration) problems.push("bad_duration");
+
+  const details = detailSentences(p, lang);
+  const base = String(p.description ?? "").trim();
+  const description = [base, details.join(" ")].filter(Boolean).join(base.endsWith(">") ? "" : " ").trim();
+
+  const body = {
+    name,
+    slug: slugify(name, taken),
+    staff: staffIds.map((id) => ({ id })),
+    isPrivate: p.status === "inactive",
+    ...(description ? { description } : {}),
+    ...(duration ?? {}),
+    ...(p.price ? { payment: { amount: p.price.value } } : {}),
+    // A folder link is not an image URL. Only send it if it could be one.
+    ...(/^https?:\/\/\S+\.(jpg|jpeg|png|webp|gif|avif)(\?|$)/i.test(p.photos_link ?? "")
+      ? { coverImage: p.photos_link } : {}),
+    variations: [],
+  };
+  return { body, problems, details };
+}
 
 /**
  * Pure: one catalogue sheet in, draft rows out. Deliberately the same shape as
@@ -744,6 +915,7 @@ export function mapCatalogueSheet(sheet, { fieldMap, nameField, scope, existingN
     const name = properties[fieldMap[nameColumn].key];
     if (!name) issues.push(`no_${nameField}`);
     if (properties.price === undefined) issues.push("no_price");
+    if (properties.duration && !parseDuration(properties.duration)) issues.push("bad_duration");
 
     // A named listing that does not exist means a row nobody can book.
     const appliesTo = String(properties.applies_to ?? "").trim();
@@ -759,10 +931,17 @@ export function mapCatalogueSheet(sheet, { fieldMap, nameField, scope, existingN
     const blocked = issues.includes(`no_${nameField}`);
     const flagged = issues.some((x) => x !== `no_${nameField}`);
 
+    // Columns the service calendar has nowhere to put. Reported so the reviewer
+    // can see what the client typed that the booking page will not show.
+    const internal = Object.fromEntries(Object.entries(fieldMap)
+      .filter(([, r]) => r.native === "internal" && properties[r.key] !== undefined)
+      .map(([, r]) => [r.key, properties[r.key]]));
+
     return {
       rowNumber: rec.rowNumber,
       name: name ?? null,
       properties,
+      internal,
       unmatchedListings: unmatched,
       unrecognised: Object.fromEntries(Object.entries(v).filter(([k]) => !fieldMap[k])),
       issues,
@@ -775,24 +954,33 @@ export function mapCatalogueSheet(sheet, { fieldMap, nameField, scope, existingN
 }
 
 /**
- * Writes catalogue rows to their own object. Same contract as
- * importProperties: writes only what it is handed, one record per row, and a
+ * Writes catalogue rows to the native service catalog. Same contract as
+ * importProperties: writes only what it is handed, one service per row, and a
  * failure on one row never stops the rest.
+ *
+ * NOTE the shape of the failure path. A row with no resolvable category or no
+ * staff is NOT sent -- it is reported with the reason. GHL would accept
+ * neither, and of the two, a missing category is the one that would quietly
+ * merge Services and Experiences onto one booking page if we defaulted it.
  */
-export async function importCatalogue(pit, locationId, rows, objectKey, nameKey) {
+export async function importServiceCatalog(pit, locationId, rows, opts = {}) {
+  const { categoryId, staffIds = [], lang = "en", existingSlugs = [] } = opts;
+  const taken = new Set(existingSlugs);
   const created = [];
   const failed = [];
   for (const row of rows) {
-    const name = row?.properties?.[nameKey];
-    if (!name) {
-      failed.push({ rowNumber: row?.rowNumber ?? null, name: row?.name ?? null, error: "a name is required" });
+    const { body, problems } = serviceBodyFrom(row, { categoryId, staffIds, lang, taken });
+    if (problems.length) {
+      failed.push({ rowNumber: row?.rowNumber ?? null, name: row?.name ?? null, error: problems.join(", ") });
       continue;
     }
+    taken.add(body.slug);
     try {
-      const record = await createObjectRecord(pit, locationId, objectKey, row.properties);
-      created.push({ rowNumber: row.rowNumber, id: record.id, name });
+      const service = await createService(pit, locationId, { ...body, serviceCategoryId: categoryId });
+      created.push({ rowNumber: row.rowNumber, id: service?.id ?? null, name: body.name, slug: body.slug });
     } catch (err) {
-      failed.push({ rowNumber: row.rowNumber, name, error: err.message || "create failed" });
+      taken.delete(body.slug);
+      failed.push({ rowNumber: row.rowNumber, name: body.name, error: err.message || "create failed" });
     }
   }
   return { created, failed };
@@ -818,16 +1006,26 @@ export async function parsePortfolio(data, { existingNames = [] } = {}) {
   // "Servicios" and "Services" both contain "servic"; "Experiencias" and
   // "Experiences" both contain "experien".
   const listingNames = [...mapped.rows.map((r) => r.name).filter(Boolean), ...existingNames];
+
+  // Which language the client filled in. It decides the prose this import
+  // appends to a service description, which the client's own GUESTS read, so
+  // getting it wrong produces an English sentence on a Spanish booking page.
+  // Taken from the sheet names, which the client cannot retype: they are the
+  // tabs of the workbook we handed them.
+  const lang = /propied/i.test(properties.name) ? "es" : "en";
+
   const catalogue = (re, opts) => {
     const sheet = wb.sheets.find((x) => re.test(x.name));
     if (!sheet) return null;
-    return { sheet: sheet.name, ...mapCatalogueSheet(sheet, { ...opts, listingNames }) };
+    const mappedSheet = mapCatalogueSheet(sheet, { ...opts, listingNames });
+    return { sheet: sheet.name, kind: opts.kind, lang, ...mappedSheet };
   };
   const services = catalogue(/servic/i, {
-    fieldMap: SERVICE_FIELD_MAP, nameField: "service_name", scope: "services",
+    fieldMap: SERVICE_FIELD_MAP, nameField: "service_name", scope: "services", kind: "service",
   });
   const experiences = catalogue(/experien/i, {
     fieldMap: EXPERIENCE_FIELD_MAP, nameField: "experience_name", scope: "experiences",
+    kind: "experience",
   });
   const count = (c) => c && !c.error
     ? { total: c.rows.length, ready: c.rows.filter((r) => r.include).length,
@@ -842,6 +1040,7 @@ export async function parsePortfolio(data, { existingNames = [] } = {}) {
     unrecognisedColumns,
     calendarChecklist: calendarChecklist(properties, mapped.rows),
     sheets: wb.sheets.map((s) => s.name),
+    lang,
     services,
     experiences,
     summary: {

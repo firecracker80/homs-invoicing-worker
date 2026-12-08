@@ -111,6 +111,65 @@ export async function createObjectRecord(pit, locationId, objectKey, properties)
   return res.record;
 }
 
+// ---- Service catalog (Services and Experiences) ---------------------------
+//
+// A service here is a PRODUCT the owner sells -- refrigerator stocking, an
+// airport transfer, a catamaran day. NOT custom_objects.service_requests,
+// which is a repair or maintenance job. Separate nouns, separate homes.
+//
+// Yari, 2026-12-08: services and experiences "don't need objects as they will
+// constantly change over time... we would be reusing the service calendar to
+// create experiences. so the categories would be service and experience
+// (en/es). that will create the distinction and separate booking pages."
+//
+// So the catalogue lives on GHL's native service calendar, and the SERVICE
+// CATEGORY is what separates the two. Verified live on DEMO-HOMS 2026-12-08:
+// five services already exist across exactly two categories, "Servicios" and
+// "Experiencias".
+//
+// THE CATEGORY IS NOT CREATABLE OR LISTABLE through the authenticated API --
+// create-service-catalog accepts a serviceCategoryId but the registry has no
+// create/list category operation. The names come from the UNAUTHENTICATED
+// public booking-options endpoint instead (same endpoint family the rentals
+// directory uses, with industryType=service). So an account whose categories
+// were never set up cannot be fixed from here; it has to be done in the UI.
+
+// Public, no Authorization header, no cookies -- returns `serviceCategories`
+// with ids, names and counts. Mirrors the rentals endpoint with a different
+// industryType.
+export async function fetchPublicServiceCatalog(locationId) {
+  const url = "https://backend.leadconnectorhq.com/calendars/bookings/options"
+    + `?locationId=${encodeURIComponent(locationId)}&industryType=service`;
+  const res = await fetch(url, { headers: { Accept: "application/json" } });
+  if (!res.ok) {
+    const err = new Error(`public service catalog failed (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  const json = await res.json();
+  return {
+    categories: json.serviceCategories ?? [],
+    services: json.services ?? [],
+    locations: json.locations ?? [],
+  };
+}
+
+export async function listServices(pit, locationId) {
+  const res = await ghlRequest(pit, "GET",
+    `/calendars/services/catalog?locationId=${encodeURIComponent(locationId)}`);
+  return res.services ?? [];
+}
+
+// `staff` is required and must hold at least one id, and `slug` must be unique
+// in the account. Both are enforced by GHL, not by us -- an empty staff array
+// is the service-calendar twin of the `422 No users found` a calendar with no
+// teamMembers returns.
+export async function createService(pit, locationId, body) {
+  const res = await ghlRequest(pit, "POST", "/calendars/services/catalog",
+    { locationId, ...body });
+  return res.service ?? res;
+}
+
 // associationId/firstRecordId/secondRecordId per the association's stored direction --
 // verified live against the Expense<->Property and Expense<->Owner associations.
 // locationId is required in the body (GHL added this requirement 2026-09-11 --
