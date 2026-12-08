@@ -288,6 +288,25 @@ function bandTier(band, policy, stay, nowMs, hoursUntil, anchorMs) {
     : { tier: "full_refund", chargePct: 0, hoursUntil: at };
 }
 
+// A charge share supplied by a person, in the two forms a person writes it.
+// Returns null for anything else, including a bare number, which is ambiguous
+// by a factor of a hundred. Out-of-range is refused too: a negative share pays
+// the guest to cancel, and above 1 keeps more than they were ever charged.
+export function managerChargePct(override) {
+  if (override === null || override === undefined) return null;
+  const raw = String(override).trim();
+  if (!raw) return null;
+  const asPct = raw.match(/^(\d+(?:[.,]\d+)?)\s*%$/);
+  if (asPct) {
+    const n = Number(asPct[1].replace(",", ".")) / 100;
+    return n >= 0 && n <= 1 ? Math.round(n * 10000) / 10000 : null;
+  }
+  const asFraction = raw.match(/^0?[.,]\d+$/) ? Number(raw.replace(",", ".")) : null;
+  if (asFraction != null && asFraction >= 0 && asFraction <= 1) return asFraction;
+  if (raw === "0" || raw === "1") return Number(raw);
+  return null;
+}
+
 export function cancellationTier(checkInDateStr, nowMs, tenant, override, stay) {
   const checkInHour = tenant.checkInHour ?? 15;              // 3 PM
   const tzOffsetHours = tenant.tzOffsetHours ?? -4;          // AST
@@ -302,6 +321,21 @@ export function cancellationTier(checkInDateStr, nowMs, tenant, override, stay) 
 
   if (isException) return { tier: "exception_full_refund", chargePct: 0, hoursUntil: round2(hoursUntil) };
 
+  // THE MANAGER'S NUMBER (2026-12-08). An override may now carry a charge
+  // share instead of only "refund it all", which is what makes a custom
+  // policy actionable: the Worker cannot price the owner's prose, so the
+  // manager reads the terms and supplies the figure.
+  //
+  // Two accepted forms and no more. "35%" is a percentage; 0.35 is a fraction.
+  // A BARE 35 IS REFUSED on purpose -- it reads as either 35% or 3500%
+  // depending on who is looking, and guessing wrong by a factor of a hundred
+  // is a cancellation that keeps the whole booking. Refused means it falls
+  // through to the policy below, never that it is silently treated as zero.
+  const managerPct = managerChargePct(override);
+  if (managerPct != null) {
+    return { tier: "manager_priced", chargePct: managerPct, hoursUntil: round2(hoursUntil), manager: true };
+  }
+
   // Default tenants: their own policy, guest-friendly unless they set tiers.
   if (!isLegacyPolicy(tenant)) {
     const policy = nativeCancellationPolicy(tenant);
@@ -311,6 +345,28 @@ export function cancellationTier(checkInDateStr, nowMs, tenant, override, stay) 
     const band = bandFor(policy, bandNightsOf(stay));
     if (band && (band.penalty || band.tiers.length || band.noticeNights != null)) {
       return bandTier(band, policy, stay, nowMs, hoursUntil, anchor);
+    }
+
+    // A CUSTOM POLICY HAS NO COMPUTABLE RATE, and must not fall through to the
+    // ladder below. Measured 2026-12-08: it did, and an empty ladder returns
+    // full_refund at any notice -- mid-stay too, where the owner had written
+    // "no refunds once the stay begins". The guest was then told no terms
+    // were recorded.
+    //
+    // chargePct is NULL, not 0. Zero is a priced answer meaning "charge
+    // nothing", and that is the bug. Null means the Worker has no number, and
+    // calcCancellation refuses to settle on it rather than multiplying by it
+    // -- null * rent is 0, so a null that reached the arithmetic would
+    // reproduce the exact defect one layer down.
+    //
+    // Per HOMS Doesn't Set Policy: the Worker stores and shows the owner's
+    // terms and never authors them. The manager reads them and sends the
+    // figure back as an override ("35%"), which is handled above.
+    if (policy.kind === "custom") {
+      return {
+        tier: "custom_policy", chargePct: null, hoursUntil: round2(hoursUntil),
+        needsManagerDecision: true, policyText: policy.customText ?? null,
+      };
     }
     if (withinGrace(policy, stay, nowMs, anchor)) return { tier: "grace_period", chargePct: 0, hoursUntil: round2(hoursUntil) };
     if (hoursUntil < 0) return { tier: "already_checked_in", chargePct: policy.checkedInChargePct, hoursUntil: round2(hoursUntil) };
@@ -354,6 +410,23 @@ export function tenantForBooking(snapshot, tenant) {
   return { ...tenant, cancellationPolicy: frozen };
 }
 
+// The owner's own words, off the terms the BOOKING was made under -- not
+// whatever the account says today. Same substitution tenantForBooking makes,
+// for the same reason: a guest is owed the policy they agreed to.
+function policyTextOf(booked) {
+  const p = nativeCancellationPolicy(booked);
+  return p.kind === "custom" ? (p.customText ?? null) : null;
+}
+
+// Exported for reschedule.js, which refuses on the same grounds when
+// shortening drops nights. One helper rather than exporting tenantForBooking
+// and nativeCancellationPolicy separately, so there is a single place that
+// knows a custom policy's text comes off the BOOKING's terms, not the
+// account's current ones.
+export function customPolicyTextFor(snapshot, tenant) {
+  return policyTextOf(tenantForBooking(snapshot, tenant));
+}
+
 export function calcCancellation(snapshot, nowMs, tenant, override) {
   // The pet fee rides with the rent: part of the rent price, so charged and
   // refunded at whatever share of it the tier keeps. It used to sit outside
@@ -379,6 +452,31 @@ export function calcCancellation(snapshot, nowMs, tenant, override) {
     rentBasis: rent,
     bookedAtMs: Date.parse(snapshot.createdAt ?? ""),
   });
+
+  // STOP BEFORE THE ARITHMETIC, not inside it.
+  //
+  // chargePct is null only for a custom policy the Worker cannot price. Every
+  // line below multiplies by it, and `null * rent` is 0 in JavaScript -- so
+  // letting a null through here would compute a full refund and settle it,
+  // which is the exact defect the null exists to stop, one layer down and
+  // harder to see.
+  //
+  // Returns a decision request, not a calculation. handleCancel turns this
+  // into a 409 and commits nothing: the booking stays as it was, so the
+  // manager can read the owner's terms and re-send with the figure.
+  if (chargePct == null) {
+    return {
+      needsManagerDecision: true,
+      tier,
+      hoursUntil,
+      policySource,
+      policyText: policyTextOf(booked),
+      rentBasis: rent,
+      cleaning: snapshot.charges.cleaningFee,
+      deposit: snapshot.securityDeposit.total,
+      processingFee: snapshot.charges.processingFee ?? 0,
+    };
+  }
 
   const cleaning = snapshot.charges.cleaningFee;
   const deposit = snapshot.securityDeposit.total;
@@ -901,6 +999,32 @@ export async function handleCancel(request, env, { notify = true, voidInvoice: s
 
   // ---- PAID booking: tiered refunds ----
   const calc = calcCancellation(snapshot, effectiveNow, tenant, body.override);
+
+  // A CUSTOM POLICY NEEDS THE MANAGER'S NUMBER BEFORE ANYTHING IS SETTLED.
+  //
+  // 409, and nothing is written: no ledger rows, no refunds, no invoice void,
+  // no notification, and the booking is NOT marked cancelled. So re-sending
+  // with the figure is a clean first attempt rather than a repair.
+  //
+  // Measured 2026-12-08, before this existed: an owner's prose policy settled
+  // as a 100% refund at any notice, mid-stay included, and the guest was told
+  // no terms were recorded. Refusing is the only honest answer -- the Worker
+  // cannot read the terms, and guessing is a refund nobody authorised.
+  if (calc.needsManagerDecision) {
+    return json({
+      error: "manager_decision_required",
+      reason: "This booking's cancellation policy is written in the owner's own words, "
+        + "so the amount to keep is not something this system can compute. "
+        + "Read the terms and re-send with override set to the share to keep, e.g. \"35%\".",
+      bookingId: snapshot.bookingId,
+      policyText: calc.policyText,
+      policySource: calc.policySource,
+      hoursUntil: calc.hoursUntil,
+      amounts: { rent: calc.rentBasis, cleaning: calc.cleaning, deposit: calc.deposit,
+                 processingFee: calc.processingFee },
+      cancelled: false,
+    }, 409);
+  }
   const note = `Cancelación ${snapshot.bookingId} — reembolso según política`;
 
     const rentCaptureId = snapshot.captures?.RENT?.captureId;

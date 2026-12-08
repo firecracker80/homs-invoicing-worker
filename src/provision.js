@@ -257,7 +257,28 @@ export function buildTenantFromCustomValues(customValues, ghlPit, paypalSecretNa
     }
     const value = rule.transform ? rule.transform(cv.value) : cv.value;
     if (value?.unparsed) {
-      for (const part of value.unparsed) policyProblems.push(`${cv.name || key}: could not read "${part}"`);
+      // A CUSTOM POLICY IS NOT A PARSE FAILURE (2026-12-08).
+      //
+      // "could not read" is the right warning for one bad clause among good
+      // ones -- somebody mistyped a rule and the account is priced wrong. It
+      // is the WRONG warning for an owner who wrote their whole policy in
+      // their own words, which is a supported choice: HOMS stores and shows
+      // the owner's terms and never authors them.
+      //
+      // Reporting it either way would train whoever provisions accounts to
+      // ignore the line, and the real mistyped-clause case is the one that
+      // costs money silently. So the two are separated, and the custom case
+      // says what actually follows from it: every cancellation on this account
+      // stops for the manager's figure.
+      if (value.kind === "custom") {
+        policyProblems.push(
+          `${cv.name || key}: written in the owner's own words, so the Worker cannot price it. ` +
+          "This is supported -- cancellations and shortenings on this account return 409 " +
+          "manager_decision_required with the terms, and settle only once a manager sends " +
+          'the share to keep (e.g. override "35%"). No refund is ever computed from this text.');
+      } else {
+        for (const part of value.unparsed) policyProblems.push(`${cv.name || key}: could not read "${part}"`);
+      }
       delete value.unparsed;
     }
     tenant[rule.tenantField] = value;

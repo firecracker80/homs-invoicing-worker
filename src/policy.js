@@ -49,6 +49,19 @@ export function nativeCancellationPolicy(tenant) {
     .filter(t => Number.isFinite(t.underHours) && t.underHours > 0)
     .sort((a, b) => a.underHours - b.underHours);
   const out = { tiers, checkedInChargePct: pct(p.checkedInChargePct), grace: graceOf(p.grace) };
+  // Carried through explicitly, for the reason the comment below already gives
+  // about exceptionRefundsCleaning: this function REBUILDS the policy, so
+  // anything it does not name is dropped between the parser and the money. A
+  // dropped `kind` would turn every custom policy back into the silent 100%
+  // refund this stamp exists to stop.
+  //
+  // Defaulted by SHAPE, not by assuming structured, for a tenant stored before
+  // the stamp existed: a stored policy with no rules in it and no kind is the
+  // old silent case, and reading it as structured is what gave the full refund.
+  if (p.kind) out.kind = p.kind;
+  else if (!tiers.length && !pct(p.checkedInChargePct) && !graceOf(p.grace)
+           && !(p.bands && Object.keys(p.bands).length)) out.kind = "none";
+  if (p.customText) out.customText = p.customText;
   // Carried through as stored. parseBandLine normalised them at provisioning
   // time and there is nothing to re-derive here; re-deriving would be a second
   // implementation of the same rules, free to disagree with the first.
@@ -379,6 +392,19 @@ export function describeCancellationPolicy(policy, locale = "en-US", nights = nu
   const t = NOTE_TEXT[/^es/i.test(String(locale)) ? "es" : "en"];
   if (!policy) return t.none;
 
+  // A CUSTOM POLICY IS SHOWN, NOT SUMMARISED. The grammar could not price it,
+  // so there is nothing to generate a sentence from -- and the one thing we
+  // must not do is print t.none ("No cancellation terms are recorded for this
+  // booking") over the top of terms the owner did write. That was the measured
+  // defect: the guest was told nothing was recorded while the owner's words
+  // sat in `unparsed`.
+  //
+  // The owner's text is passed through verbatim. No translation: it is their
+  // wording, and a paraphrase of a refund term is a different term.
+  if (policy.kind === "custom" && policy.customText) {
+    return opts.hasProcessingFee ? `${policy.customText} ${t.fee}` : policy.customText;
+  }
+
   const parts = [];
 
   // Only the band that would actually apply, when the stay length is known.
@@ -508,7 +534,28 @@ export function parseCancellationPolicy(text) {
   let grace = null;
   const unparsed = [];
   let raw = String(text ?? "").trim();
-  if (!raw || /^(none|ninguna|no)$/i.test(raw)) return { tiers, checkedInChargePct, grace, unparsed, exceptionRefundsCleaning };
+  // THREE STATES, STORED NOT INFERRED (2026-12-08).
+  //
+  // Until now the only signal was "did any tier parse", and downstream code
+  // read empty tiers as "no restrictions" -- so an owner who wrote their terms
+  // in their own words got a silent 100% refund at any time, mid-stay
+  // included, and the guest was told no terms were recorded.
+  //
+  // Once a prose policy is legitimate, "nothing parsed" stops being an alarm
+  // and becomes an expected state, and nothing can tell these apart any more:
+  //
+  //   none        blank, or an explicit "none"/"ninguna". A real instruction:
+  //               refund everything. provision.js marks it blankIsMeaningful.
+  //   custom      the owner wrote terms the grammar cannot price. The Worker
+  //               never has to UNDERSTAND them -- only store them, show them,
+  //               and take the manager's number (HOMS Doesn't Set Policy).
+  //   structured  at least one rule parsed, so the Worker can price it.
+  //
+  // So the kind is recorded HERE, at the one moment something knows, and every
+  // consumer reads the stamp instead of re-deriving it from tiers.length.
+  if (!raw || /^(none|ninguna|no)$/i.test(raw)) {
+    return { kind: "none", tiers, checkedInChargePct, grace, unparsed, exceptionRefundsCleaning };
+  }
 
   // Band lines come out BEFORE anything else, and that order is load-bearing.
   // The short-stay parser splits on commas, so a band left in place has its
@@ -618,7 +665,25 @@ export function parseCancellationPolicy(text) {
     }
   }
   tiers.sort((a, b) => a.underHours - b.underHours);
-  return withBands({ tiers, checkedInChargePct, grace, unparsed, exceptionRefundsCleaning });
+
+  // Structured if ANY rule came out. A policy with one unreadable clause
+  // alongside three good ones is still structured -- the clause lands in
+  // `unparsed` where somebody can see it, which is the existing behaviour and
+  // the right one. Custom means NOTHING priceable parsed and there was text,
+  // which is the owner writing their own terms.
+  const priced = tiers.length > 0
+    || checkedInChargePct > 0
+    || grace != null
+    || Object.keys(bands).length > 0
+    || exceptionRefundsCleaning != null;
+  const kind = priced ? "structured" : "custom";
+  const out = { kind, tiers, checkedInChargePct, grace, unparsed, exceptionRefundsCleaning };
+  // The owner's exact words, kept verbatim so the guest can be shown the terms
+  // their booking was actually made under. Only on a custom policy: on a
+  // structured one the describe* text is generated from the rules, and keeping
+  // a second copy of the sentence invites the two to disagree.
+  if (kind === "custom") out.customText = raw;
+  return withBands(out);
 }
 
 // The Pet Fee line GHL adds, by name. Clients start in the DR, so Spanish

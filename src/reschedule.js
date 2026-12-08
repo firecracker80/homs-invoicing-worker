@@ -12,7 +12,7 @@ import { calcSecurityDeposit, round2 } from "./deposit-engine.js";
 import { depositConfigFor, processingFeePctFor } from "./policy.js";
 import { writeAndSyncRows, bookingTotalOf, earnedAddOns } from "./ledger.js";
 import { updateObjectRecord } from "./ghl.js";
-import { adminAuthorized, notifyAndRecord, cancellationTier, bandNightsFromSnapshot, MANUAL_REFUND_REF, MANUAL_SUFFIX } from "./cancellation.js";
+import { adminAuthorized, notifyAndRecord, cancellationTier, bandNightsFromSnapshot, customPolicyTextFor, MANUAL_REFUND_REF, MANUAL_SUFFIX } from "./cancellation.js";
 import { paymentConfirmedPayload } from "./payment.js";
 import { updateGhlBookingDates } from "./ghl-calendar.js";
 import { updateInvoiceForReschedule, workerBillsDeposit } from "./ghl-invoice.js";
@@ -538,6 +538,24 @@ export async function handleReschedule(request, env) {
       rentBasis: lostRent,
       bookedAtMs: Date.parse(snapshot.createdAt ?? ""),
     });
+    // SHORTENING IS A PARTIAL CANCELLATION, so it needs the same refusal.
+    //
+    // chargePct is null only for a custom policy the Worker cannot price, and
+    // `lostRent * null` is 0 -- which would refund every dropped night in full
+    // under terms that may say the opposite. 409, nothing written, and the
+    // manager re-sends with the share to keep.
+    if (chargePct == null) {
+      return json({
+        error: "manager_decision_required",
+        reason: "Shortening this stay cancels nights under a policy written in the owner's own "
+          + "words, so the amount to keep is not something this system can compute. "
+          + "Read the terms and re-send with override set to the share to keep, e.g. \"35%\".",
+        bookingId: snapshot.bookingId,
+        policyText: customPolicyTextFor(snapshot, tenant),
+        droppedNights, lostRent, hoursUntil,
+        rescheduled: false,
+      }, 409);
+    }
     const adminFee = round2(lostRent * chargePct);
     netRentDelta = round2(-(lostRent - adminFee)); // always <= 0, since chargePct maxes at 1.00
     cancellationInfo = { tier, chargePct, hoursUntil, lostRent, adminFee };

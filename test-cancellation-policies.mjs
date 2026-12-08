@@ -132,7 +132,21 @@ for (const n of [1, 2, 3, 10, 20]) {
 is("Spanish name resolves", charge("Moderada", 3 * DAY).amount, 550);
 is("name with a note resolves", charge("Moderate (5 days)", 3 * DAY).amount, 550);
 is("no policy = full refund", charge("", 2 * HOUR).amount, 0);
-is("unreadable policy = full refund", charge("ask me", 2 * HOUR).amount, 0);
+// WAS: is("unreadable policy = full refund", charge("ask me", 2 * HOUR).amount, 0)
+//
+// That assertion pinned the defect. An owner's own-words policy parsed to no
+// tiers, and no tiers was read as "no restrictions", so the Worker refunded
+// everything at any notice -- mid-stay included, where the owner may have
+// written the opposite -- and told the guest no terms were recorded.
+//
+// A custom policy now yields NO rate at all (chargePct null, so .amount is
+// undefined) and the money path refuses rather than computing. Pinned in full
+// by test-custom-policy-needs-manager.mjs; kept here because this is the file
+// somebody reads to learn what the policy engine does with a given sentence.
+is("own-words policy yields no computed charge", charge("ask me", 2 * HOUR).amount, undefined);
+is("own-words policy is kind custom", parseCancellationPolicy("ask me").kind, "custom");
+is("blank policy is kind none, and still refunds all", parseCancellationPolicy("").kind, "none");
+is("blank policy still computes a full refund", charge("", 2 * HOUR).amount, 0);
 
 // The legacy written format still parses and still wins where it is set.
 const legacy = parseCancellationPolicy("24h 50%, 5 dias 20%, llegada 100%");
