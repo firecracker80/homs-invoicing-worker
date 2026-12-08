@@ -224,6 +224,25 @@ export const HEADER_ALIASES = {
   "plataforma(s) de calendario": "Calendar Platform(s)",
   "enlaces de calendario (.ics)": "Calendar Export Links (.ics)",
   "carpeta de fotos": "Photos Folder Link",
+  // Services sheet
+  "nombre del servicio": "Service Name",
+  "categoria": "Category",
+  "duracion": "Duration",
+  "precio": "Price",
+  "unidad de precio": "Price Unit",
+  "complementos (opcional, separados por comas)": "Add-Ons (optional, comma-separated)",
+  "proveedor / personal asignado": "Provider / Staff Assigned",
+  "lugar": "Location",
+  'aplica a (nombres de propiedades o "todas")': 'Applies To (Property Names or "All")',
+  "aviso previo requerido": "Booking Notice Required",
+  // Experiences sheet
+  "nombre de la experiencia": "Experience Name",
+  "participantes minimos": "Min Participants",
+  "dificultad": "Difficulty",
+  "temporada / ventana de disponibilidad": "Season / Availability Window",
+  "punto de encuentro / recogida": "Meeting Point / Pickup Location",
+  "que incluye": "What's Included",
+  'aplica a (nombres de propiedades o "n/a")': 'Applies To (Property Names or "N/A")',
   // account-level
   "moneda": "Currency",
   "politica de cancelacion": "Cancellation Policy",
@@ -236,9 +255,22 @@ export const HEADER_ALIASES = {
   "horas de gracia (estancias largas)": "Grace Hours (long stays)",
 };
 
-/** The canonical English header for a header cell written in any supported language. */
-export function canonicalHeader(name) {
-  return HEADER_ALIASES[normHeader(name)] ?? name;
+// Some words are the same in Spanish but mean different fields on different
+// sheets: "Capacidad maxima" is Max Occupancy on Properties (how many guests
+// sleep there) and Max Capacity on Experiences (how many can join a tour).
+// A flat map would silently file one as the other, so a sheet may override.
+const SHEET_HEADER_ALIASES = {
+  experiences: { "capacidad maxima": "Max Capacity" },
+};
+
+/**
+ * The canonical English header for a header cell written in any supported
+ * language. `scope` names the sheet kind when its words differ from the
+ * default reading.
+ */
+export function canonicalHeader(name, scope) {
+  const k = normHeader(name);
+  return (scope && SHEET_HEADER_ALIASES[scope]?.[k]) ?? HEADER_ALIASES[k] ?? name;
 }
 
 /**
@@ -246,13 +278,13 @@ export function canonicalHeader(name) {
  * English form. Idempotent: an English workbook passes through untouched, which
  * is what makes it safe to apply at all three read sites.
  */
-function canonicalRows(sheet) {
+function canonicalRows(sheet, scope) {
   const { headers, records } = rowsByHeader(sheet);
   const canonHeaders = {};
-  for (const [col, name] of Object.entries(headers)) canonHeaders[col] = canonicalHeader(name);
+  for (const [col, name] of Object.entries(headers)) canonHeaders[col] = canonicalHeader(name, scope);
   const canonRecords = records.map((rec) => ({
     rowNumber: rec.rowNumber,
-    values: Object.fromEntries(Object.entries(rec.values).map(([k, v]) => [canonicalHeader(k), v])),
+    values: Object.fromEntries(Object.entries(rec.values).map(([k, v]) => [canonicalHeader(k, scope), v])),
   }));
   return { headers: canonHeaders, records: canonRecords };
 }
@@ -583,6 +615,189 @@ export function calendarChecklist(sheet, rows) {
   });
 }
 
+// ---- The catalogue sheets: Services and Experiences -------------------------
+//
+// A SERVICE HERE IS A PRODUCT, NOT A SERVICE REQUEST. Yari, 2026-12-08:
+// "this service is for when a service like refrigerator stocking is offered.
+// this service is a product. the service request is when a repair or
+// maintenance needs doing."
+//
+// So these must NEVER be written to custom_objects.service_requests, which is
+// the operational object -- a repair or maintenance job raised against a
+// property. Two different nouns that happen to share a word. They are separate
+// objects and the import keeps them separate.
+//
+// WHAT THIS DOES NOT DO: change any pricing. The Worker never reads a
+// catalogue. pairAddOns (multi-listing.js) identifies an add-on NEGATIVELY --
+// any invoice line that is not a listing line, a cleaning fee or a
+// pass-through. So a price imported here teaches the Worker nothing; it is the
+// manager's record of what is on offer, and what the booking surface shows.
+// Per Yari 2026-11-30 a service or experience is sold through its own GHL
+// calendar with "collect payment" switched on, and this import does not create
+// that calendar -- the same limit the rental listings have.
+
+export const SERVICE_OBJECT = "custom_objects.service_items";
+export const EXPERIENCE_OBJECT = "custom_objects.experience_packages";
+
+const STATUS_OPTION = {
+  active: "active", inactive: "inactive",
+  activa: "active", activo: "active", inactiva: "inactive", inactivo: "inactive",
+};
+
+const SERVICE_FIELD_MAP = {
+  "Service Name": { key: "service_name" },
+  "Status": { key: "status", option: STATUS_OPTION },
+  "Category": { key: "category", option: {
+    housekeeping: "housekeeping", transportation: "transportation", concierge: "concierge",
+    wellness: "wellness", "food & beverage": "food_beverage", other: "other",
+    limpieza: "housekeeping", transporte: "transportation", conserjeria: "concierge",
+    bienestar: "wellness", "comida y bebida": "food_beverage", otro: "other", otra: "other" } },
+  "Description": { key: "description" },
+  "Duration": { key: "duration" },
+  "Price": { key: "price", money: true },
+  "Price Unit": { key: "price_unit", option: {
+    "per session": "per_session", "per hour": "per_hour", flat: "flat", "per person": "per_person",
+    "por sesion": "per_session", "por hora": "per_hour", fijo: "flat", fija: "flat",
+    "por persona": "per_person" } },
+  "Add-Ons (optional, comma-separated)": { key: "add_ons" },
+  "Provider / Staff Assigned": { key: "provider" },
+  "Location": { key: "location", option: {
+    "on-site": "on_site", "off-site": "off_site", "guest's unit": "guest_unit",
+    "specific address": "specific_address",
+    "en el sitio": "on_site", "fuera del sitio": "off_site",
+    "unidad del huesped": "guest_unit", "direccion especifica": "specific_address" } },
+  'Applies To (Property Names or "All")': { key: "applies_to" },
+  "Booking Notice Required": { key: "notice_required" },
+  "Photos Folder Link": { key: "photos_link" },
+};
+
+const EXPERIENCE_FIELD_MAP = {
+  "Experience Name": { key: "experience_name" },
+  "Status": { key: "status", option: STATUS_OPTION },
+  "Description": { key: "description" },
+  "Duration": { key: "duration" },
+  "Max Capacity": { key: "max_capacity", number: true },
+  "Min Participants": { key: "min_participants", number: true },
+  "Price": { key: "price", money: true },
+  "Price Unit": { key: "price_unit", option: {
+    "per person": "per_person", "per group": "per_group", flat: "flat",
+    "por persona": "per_person", "por grupo": "per_group", fijo: "flat", fija: "flat" } },
+  "Add-Ons (optional, comma-separated)": { key: "add_ons" },
+  "Difficulty": { key: "difficulty", option: {
+    easy: "easy", moderate: "moderate", challenging: "challenging", "n/a": "na",
+    facil: "easy", moderada: "moderate", moderado: "moderate",
+    exigente: "challenging", dificil: "challenging" } },
+  "Season / Availability Window": { key: "season_window" },
+  "Meeting Point / Pickup Location": { key: "meeting_point" },
+  "What's Included": { key: "whats_included" },
+  'Applies To (Property Names or "N/A")': { key: "applies_to" },
+  "Photos Folder Link": { key: "photos_link" },
+};
+
+// "All"/"Todas"/"N/A" mean the row is not pinned to a named listing.
+const APPLIES_TO_ANY = new Set(["all", "todas", "todos", "n/a", "na", "none", "ninguna", ""]);
+
+/**
+ * Pure: one catalogue sheet in, draft rows out. Deliberately the same shape as
+ * mapPropertiesSheet (rows with properties/issues/include/blocked) so the
+ * reviewer UI treats all three sheets alike.
+ *
+ * `listingNames` is every listing the client is bringing -- from this same
+ * workbook and from the account. A row whose "Applies To" names something that
+ * is in neither is FLAGGED, not dropped: a typo'd property name would
+ * otherwise produce a service nobody can ever book, silently.
+ */
+export function mapCatalogueSheet(sheet, { fieldMap, nameField, scope, existingNames = [], listingNames = [] } = {}) {
+  const { headers, records } = canonicalRows(sheet, scope);
+  const headerNames = Object.values(headers);
+  const nameColumn = Object.keys(fieldMap)[0];
+  if (!headerNames.includes(nameColumn)) {
+    return { error: "no_name_column", column: nameColumn, headers: headerNames };
+  }
+
+  const known = new Set(existingNames.map(norm));
+  const listings = new Set(listingNames.map(norm));
+  const seen = new Set();
+  const truncated = records.length > MAX_ROWS;
+
+  const rows = records.slice(0, MAX_ROWS).map((rec, i) => {
+    const v = rec.values;
+    const issues = [];
+    const properties = {};
+
+    for (const [column, rule] of Object.entries(fieldMap)) {
+      const raw = v[column];
+      if (raw === undefined || raw === "") continue;
+      let value;
+      if (rule.option) {
+        value = rule.option[normHeader(raw)];
+        if (!value) { issues.push(`unknown_${rule.key}`); continue; }
+      } else if (rule.number || rule.money) {
+        value = num(raw);
+      } else {
+        value = raw;
+      }
+      if (value === null || value === undefined) { issues.push(`bad_${rule.key}`); continue; }
+      properties[rule.key] = rule.money ? { value, currency: "default" } : value;
+    }
+
+    const name = properties[fieldMap[nameColumn].key];
+    if (!name) issues.push(`no_${nameField}`);
+    if (properties.price === undefined) issues.push("no_price");
+
+    // A named listing that does not exist means a row nobody can book.
+    const appliesTo = String(properties.applies_to ?? "").trim();
+    const unmatched = appliesTo.split(",").map((x) => norm(x))
+      .filter((x) => x && !APPLIES_TO_ANY.has(x) && !listings.has(x));
+    if (unmatched.length) issues.push("applies_to_unknown");
+
+    if (name && known.has(norm(name))) issues.push("already_in_account");
+    if (name && seen.has(norm(name))) issues.push("duplicate_in_file");
+    if (name) seen.add(norm(name));
+    if (looksLikeExampleRow(v, i === 0)) issues.push("example_row");
+
+    const blocked = issues.includes(`no_${nameField}`);
+    const flagged = issues.some((x) => x !== `no_${nameField}`);
+
+    return {
+      rowNumber: rec.rowNumber,
+      name: name ?? null,
+      properties,
+      unmatchedListings: unmatched,
+      unrecognised: Object.fromEntries(Object.entries(v).filter(([k]) => !fieldMap[k])),
+      issues,
+      include: !blocked && !flagged,
+      blocked,
+    };
+  });
+
+  return { rows, truncated, headers: headerNames };
+}
+
+/**
+ * Writes catalogue rows to their own object. Same contract as
+ * importProperties: writes only what it is handed, one record per row, and a
+ * failure on one row never stops the rest.
+ */
+export async function importCatalogue(pit, locationId, rows, objectKey, nameKey) {
+  const created = [];
+  const failed = [];
+  for (const row of rows) {
+    const name = row?.properties?.[nameKey];
+    if (!name) {
+      failed.push({ rowNumber: row?.rowNumber ?? null, name: row?.name ?? null, error: "a name is required" });
+      continue;
+    }
+    try {
+      const record = await createObjectRecord(pit, locationId, objectKey, row.properties);
+      created.push({ rowNumber: row.rowNumber, id: record.id, name });
+    } catch (err) {
+      failed.push({ rowNumber: row.rowNumber, name, error: err.message || "create failed" });
+    }
+  }
+  return { created, failed };
+}
+
 export async function parsePortfolio(data, { existingNames = [] } = {}) {
   const wb = await readWorkbook(data);
   // "Propiedades" does not contain "propert" -- propi vs prope. That one letter
@@ -596,6 +811,29 @@ export async function parsePortfolio(data, { existingNames = [] } = {}) {
   const { settings, disagreements } = accountSettingsFrom(properties, mapped.rows);
   const unrecognisedColumns = [...new Set(mapped.rows.flatMap((r) => Object.keys(r.unrecognised)))];
 
+  // The catalogue sheets. Both are OPTIONAL: a client with no services and no
+  // experiences submits the same workbook with those tabs untouched, and must
+  // not be told anything is wrong. A missing sheet is null, not an error.
+  //
+  // "Servicios" and "Services" both contain "servic"; "Experiencias" and
+  // "Experiences" both contain "experien".
+  const listingNames = [...mapped.rows.map((r) => r.name).filter(Boolean), ...existingNames];
+  const catalogue = (re, opts) => {
+    const sheet = wb.sheets.find((x) => re.test(x.name));
+    if (!sheet) return null;
+    return { sheet: sheet.name, ...mapCatalogueSheet(sheet, { ...opts, listingNames }) };
+  };
+  const services = catalogue(/servic/i, {
+    fieldMap: SERVICE_FIELD_MAP, nameField: "service_name", scope: "services",
+  });
+  const experiences = catalogue(/experien/i, {
+    fieldMap: EXPERIENCE_FIELD_MAP, nameField: "experience_name", scope: "experiences",
+  });
+  const count = (c) => c && !c.error
+    ? { total: c.rows.length, ready: c.rows.filter((r) => r.include).length,
+        needsReview: c.rows.filter((r) => !r.include).length }
+    : null;
+
   return {
     rows: mapped.rows,
     truncated: mapped.truncated,
@@ -604,10 +842,14 @@ export async function parsePortfolio(data, { existingNames = [] } = {}) {
     unrecognisedColumns,
     calendarChecklist: calendarChecklist(properties, mapped.rows),
     sheets: wb.sheets.map((s) => s.name),
+    services,
+    experiences,
     summary: {
       total: mapped.rows.length,
       ready: mapped.rows.filter((r) => r.include).length,
       needsReview: mapped.rows.filter((r) => !r.include).length,
+      services: count(services),
+      experiences: count(experiences),
     },
   };
 }
