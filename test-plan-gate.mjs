@@ -205,4 +205,37 @@ const resolve = (tenant, location, extra = {}) => {
   console.log("10) the demo switch is admin-only and touches demo records only");
 }
 
+{
+  // A demo override must NOT be cached. The cache is per-isolate, so the POST
+  // that flips the plan and the GET that reads it often land in different
+  // isolates and clearPlanCache() cannot reach the one serving the next
+  // request. Seen live 2026-12-09: a flip back to control kept 402-ing for
+  // ~15s while /admin/plan already reported control.
+  const cache = new Map();
+  const demoTenant = { ghlPit: "pit", plan: "operate", demoMode: true };
+  let calls = 0;
+  const ask = (tenant) => resolveTenantPlan(envFor(tenant), "L1", {
+    tenant, cache, now: 1000,
+    fetchLocation: async () => { calls++; return loc({ saasMode: "none" }); },
+  });
+
+  assert.equal((await ask(demoTenant)).plan, "operate");
+  assert.equal((await ask(demoTenant)).plan, "operate");
+  assert.equal(calls, 2, "a demo account is re-resolved every time, never served from cache");
+  assert.equal(cache.size, 0, "and nothing is stored for it");
+
+  // A paying client IS still cached -- a page of panels must not cost one GHL
+  // round trip per panel.
+  calls = 0;
+  const payer = { ghlPit: "pit" };
+  const paid = () => resolveTenantPlan(envFor(payer), "L2", {
+    tenant: payer, cache, now: 1000,
+    fetchLocation: async () => { calls++; return subscribed("prod_VexLcVjcq98VFz"); },
+  });
+  assert.equal((await paid()).plan, "report");
+  assert.equal((await paid()).plan, "report");
+  assert.equal(calls, 1, "a subscription is resolved once and cached");
+  console.log("11) demo plans are never cached; subscriptions still are");
+}
+
 console.log("\nPASS — the plan gate reads the live subscription, nothing stored can override it for a paying client, it fails open when GHL is unreachable, and the demo switch reaches demo records only");

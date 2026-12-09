@@ -239,4 +239,33 @@ const demoOpts = (body, spy) => ({
   assert.deepEqual(spy, [], "and the demo override was never consulted");
 }
 
+{
+  // Same rule as the invoicing Worker: a demo override is never cached,
+  // because this cache lives in one isolate and the flip lands in another.
+  const cache = new Map();
+  let loads = 0;
+  const ask = () => resolvePlan(envWith(), "L1", {
+    fetchLocation: async () => { loads++; return notSaasLoc; },
+    cache, now: 1000,
+    fetchDemoPlan: async () => ({ demoMode: true, plan: "operate" }),
+  });
+  assert.equal((await ask()).plan, "operate");
+  assert.equal((await ask()).plan, "operate");
+  assert.equal(loads, 2, "a demo account is re-resolved every time");
+  assert.equal(cache.size, 0, "and nothing is stored for it");
+
+  // A paying client is still cached.
+  loads = 0;
+  // "L1" because envWith() only has a tenant record for that id; a different
+  // id would resolve as no-tenant-record and prove nothing about caching.
+  const paid = () => resolvePlan(envWith(), "L1", {
+    fetchLocation: async () => { loads++; return saasLocation("prod_VexLcVjcq98VFz"); },
+    cache, now: 1000,
+  });
+  assert.equal((await paid()).plan, "report");
+  assert.equal((await paid()).plan, "report");
+  assert.equal(loads, 1, "a subscription is resolved once and cached");
+  console.log("the demo override is never cached; subscriptions still are");
+}
+
 console.log("PASS — plan read live from the subscription: tiers, dead statuses, fail-open, unmapped products, cache TTL, 403 shape");

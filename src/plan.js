@@ -47,7 +47,16 @@ export async function resolveTenantPlan(env, locationId, deps = {}) {
     if (hit && hit.expires > now) return hit.value;
   }
   const value = await computeTenantPlan(env, locationId, deps);
-  if (!deps.noCache) cache.set(locationId, { value, expires: now + CACHE_TTL_MS });
+  // A demo override is never cached, and that is not an optimization choice.
+  // This Map lives in ONE isolate. Cloudflare runs many, so the POST that
+  // flips the plan and the GET that reads it routinely land in different ones
+  // -- clearPlanCache() cannot reach the isolate serving the next request.
+  // Seen live on 2026-12-09: a flip back to control kept returning 402 for
+  // ~15s with /admin/plan already reporting control. Caching the ONE account
+  // a demo runs on buys nothing and makes the switch look broken.
+  if (!deps.noCache && value.source !== "demo-override") {
+    cache.set(locationId, { value, expires: now + CACHE_TTL_MS });
+  }
   return value;
 }
 
