@@ -1,0 +1,26 @@
+# The 63-test suite existed for months with nothing running it: a wrong string
+# shipped unless a person remembered to run `npm test`. That is how the
+# cancellation note came to say "hours of booking" while the code measured from
+# confirmation. This runs the suite on every push and pull request.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      # The suite is plain node with no imports from node_modules, so install is
+      # best-effort: a dependency problem must not masquerade as a test failure.
+      - name: Install (best effort)
+        run: npm ci || npm install || echo "no install needed"
+      # test:all, not test: the bare `test` script skips homs-admin-dashboard,
+      # which lives in this repo and deploys as its own Worker. 65 vs 102.
+      - name: Run the suite (both Workers)
+        run: npm run test:all
