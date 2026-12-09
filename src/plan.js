@@ -1,64 +1,119 @@
-// plan.js — which HOMS plan a tenant is on, and what that plan is allowed to reach.
+// plan.js -- which HOMS plan an account holds, and what that plan reaches.
 //
-// Context (homs-tier-split-and-gating.md, re-checked 2026-12-08): the SaaS
-// Configurator gates billing, the snapshot and GHL-native features, but it
-// cannot gate code running on Cloudflare or in AI Studio. Before this module
-// every tenant got byte-identical behaviour from the Worker regardless of what
-// they paid: an Operate client could open a manager P&L.
+// THE SOURCE OF TRUTH IS THE CLIENT'S LIVE SUBSCRIPTION, not a stored field.
+// That is a correction of this file's first version (2026-12-09), which gated
+// on `tenant.plan` in KV while the dashboard gated on the subscription. Two
+// sources for one question disagree the moment a client upgrades: the
+// subscription moves immediately, the stored copy only at the next provision.
+// The dashboard would then allow a statement that this Worker refuses, and the
+// client would see a broken panel instead of the upgrade they just paid for.
+// A downgrade drifts the other way, which is worse, because it is silent.
 //
-// The tier contents are public on bookhoms.com/checkout, so the mapping below
-// is not an invention -- it is the published split:
+// So nothing stored can raise or lower what a paying client bought. The one
+// stored value still honoured is a DEMO override, and only on a record
+// explicitly flagged demoMode -- see demoPlanOf.
+//
+// The published split (bookhoms.com/checkout) decides the boundaries:
 //   operate  -- bookings, invoices, payments, deposits, cancellations
 //   report   -- + statements, the P&L view, expense approval
 //   control  -- + Conversation AI, receipt reading
 //
-// Conversation AI and receipt reading have no route in this Worker (they are
-// GHL-native and AI-Studio-side), so "control" has no boundary to enforce here
-// yet. It is in the rank so the ordering is complete and so a control tenant
-// passes every report-level check.
-//
-// DENY BY DEFAULT. A tenant record with no `plan` is refused anything above
-// operate. This is deliberate and it is the whole point: the failure that
-// exists today is that an unset field silently grants everything. An unset
-// plan is not evidence of entitlement, it is absence of evidence.
-export const PLAN_RANK = { operate: 1, report: 2, control: 3 };
+// Conversation AI and receipt reading are GHL-native and AI-Studio-side, so
+// "control" has no boundary to enforce here yet; it is in the rank so a control
+// tenant passes every report-level check.
+import { fetchLocation } from "./ghl.js";
+import {
+  PLAN_RANK, planOf, PLANS, PLAN_BY_STRIPE_PRODUCT, ENTITLED_STATUSES,
+  PLAN_FLOOR, PLAN_WHEN_NOT_SAAS, planFromLocation, demoPlanOf
+} from "./plan-policy.js";
 
-// The tenant's plan, normalized, or null when absent/unrecognized.
-// A value we do not recognize is treated as absent rather than as the nearest
-// match: guessing which plan "Report+" or "pro" meant would be the same silent
-// grant this module exists to remove.
-export function planOf(tenant) {
-  const raw = String(tenant?.plan ?? "").trim().toLowerCase();
-  return Object.prototype.hasOwnProperty.call(PLAN_RANK, raw) ? raw : null;
+export {
+  PLAN_RANK, planOf, PLANS, PLAN_BY_STRIPE_PRODUCT, ENTITLED_STATUSES,
+  PLAN_FLOOR, PLAN_WHEN_NOT_SAAS, planFromLocation, demoPlanOf
+};
+
+// 60s, matching the dashboard. Long enough that a page of panels costs one
+// lookup, short enough that an upgrade is visible while the client is still
+// looking at the screen they bought it on.
+const CACHE_TTL_MS = 60_000;
+const planCache = new Map();
+export function clearPlanCache() { planCache.clear(); }
+
+export async function resolveTenantPlan(env, locationId, deps = {}) {
+  const now = deps.now ?? Date.now();
+  const cache = deps.cache ?? planCache;
+  if (!deps.noCache) {
+    const hit = cache.get(locationId);
+    if (hit && hit.expires > now) return hit.value;
+  }
+  const value = await computeTenantPlan(env, locationId, deps);
+  if (!deps.noCache) cache.set(locationId, { value, expires: now + CACHE_TTL_MS });
+  return value;
 }
 
-export function planAllows(tenant, minimum) {
-  const current = planOf(tenant);
-  if (!current) return false;
-  const floor = PLAN_RANK[minimum];
-  if (!floor) throw new Error(`Unknown minimum plan: ${minimum}`);
-  return PLAN_RANK[current] >= floor;
+async function computeTenantPlan(env, locationId, deps) {
+  const tenant = deps.tenant !== undefined
+    ? deps.tenant
+    : await env.TENANTS.get(locationId, { type: "json" });
+  if (!tenant) return { plan: PLAN_WHEN_NOT_SAAS, source: "no-tenant-record" };
+
+  // A demo override, and ONLY where the account is not a paying customer.
+  // Deliberately NOT checked first: a demoMode flag must not be a way to lift
+  // or lower a live subscription, which is the same rule the dashboard follows.
+  // Keeping the two identical is the point of sharing plan-policy.js.
+  const notSaas = (source) => demoPlanOf(tenant) ?? { plan: PLAN_WHEN_NOT_SAAS, source };
+
+  const pit = tenant.ghlPit || (tenant.ghlPitSecretName && env[tenant.ghlPitSecretName]);
+  if (!pit) return notSaas("no-pit");
+
+  const load = deps.fetchLocation ?? fetchLocation;
+  let location;
+  try {
+    location = await load(pit, locationId);
+  } catch (err) {
+    // Fail OPEN. See PLAN_WHEN_NOT_SAAS.
+    return notSaas(`lookup-failed:${err?.status ?? "error"}`);
+  }
+
+  const resolved = planFromLocation(location);
+  // "saas:" means no active SaaS mode -- the agency's own accounts and any
+  // hand-provisioned one. A LAPSED subscription ("status:...") is a real
+  // customer and is never liftable by anything stored.
+  return resolved.source.startsWith("saas:") ? notSaas(resolved.source) : resolved;
+}
+
+/**
+ * Does this account hold at least `required`?
+ * Returns the whole resolution, never a bare boolean, because a caller that
+ * denies needs the plan and the source to say anything useful -- and because
+ * "allowed" and "allowed because the lookup failed open" must be tellable
+ * apart from the outside.
+ */
+export async function planAtLeast(env, locationId, required, deps = {}) {
+  const floor = PLAN_RANK[required];
+  if (!floor) throw new Error(`Unknown required plan: ${required}`);
+  const r = await resolveTenantPlan(env, locationId, deps);
+  return { ...r, required, ok: (PLAN_RANK[r.plan] ?? 0) >= floor };
 }
 
 // null when allowed; otherwise { status, body } for the caller to pass to its
-// own json() helper. Returns a payload rather than a Response because each
-// module in this Worker defines its own json().
+// own json() helper -- each module in this Worker defines one.
 //
 // 402 rather than 403: this is not "you may never", it is "your plan does not
-// include this" -- a billing state, and the dashboard can act on it.
-export function planDenial(tenant, minimum, feature) {
-  if (planAllows(tenant, minimum)) return null;
-  const current = planOf(tenant);
+// include this" -- a billing state the dashboard can act on.
+export function planDenial(gate, feature) {
+  if (gate.ok) return null;
   return {
     status: 402,
     body: {
       error: "plan_required",
       feature,
-      requires: minimum,
-      plan: current || "unset",
-      message: current
-        ? `${feature} is included from the ${minimum} plan up; this account is on ${current}.`
-        : `${feature} is included from the ${minimum} plan up. This account has no plan set, so it is refused by default -- set wplan in GHL and re-provision the tenant.`
+      requires: gate.required,
+      plan: gate.plan,
+      planSource: gate.source,
+      subscriptionStatus: gate.status ?? null,
+      message: `${feature} is included from the ${gate.required} plan up; this account is on ${gate.plan}.`
     }
   };
 }
+

@@ -12,6 +12,14 @@
 
 import { fetchLocation } from "./ghl.js";
 import { invoicingFetch } from "./invoicing.js";
+// The plan rules live in ONE file, shared with the invoicing Worker. Before
+// this, each had its own copy of the product map and its own idea of what a
+// lapsed subscription meant -- two definitions of one question, free to drift.
+import {
+  PLANS, PLAN_BY_STRIPE_PRODUCT, PLAN_FLOOR, PLAN_WHEN_NOT_SAAS, planFromLocation
+} from "../../src/plan-policy.js";
+
+export { PLANS, PLAN_BY_STRIPE_PRODUCT };
 
 export async function getTenant(env, locationId) {
   if (!locationId) return null;
@@ -42,38 +50,7 @@ export function resolvePit(env, tenant) {
 // STATUS comes with it, so a cancelled or past-due client loses the paid tier
 // automatically rather than keeping it until somebody notices.
 
-export const PLANS = ["operate", "report", "control"];
-
-// Keyed on the STRIPE PRODUCT id, and that choice matters (Yari, 2026-11-21).
-// The monthly and annual prices of one plan are two different price ids, and a
-// price id changes whenever the price is edited. GHL's own saasPlanId is not
-// stable either -- it can be regenerated. The Stripe product survives all of
-// that, so it is the only durable key.
-export const PLAN_BY_STRIPE_PRODUCT = {
-  prod_Vex1k1bjvv40dI: "operate",
-  prod_VexLcVjcq98VFz: "report",
-  prod_VexU1CINuAU0tr: "control",
-};
-
-// Anything else -- canceled, past_due, unpaid, incomplete, paused -- is not a
-// paying subscription, whatever it once was.
-const ENTITLED_STATUSES = new Set(["active", "trialing"]);
-
-// Where a lapsed or unrecognised subscription lands. Not "no access": they are
-// still a client with data, and cutting a past_due account off from its own
-// bookings mid-dunning helps nobody. They lose the paid tier, not the product.
-const PLAN_FLOOR = PLANS[0];
-
-// What an account that is NOT a SaaS customer gets. That is the agency's own
-// accounts -- HOMS, DEMO-HOMS -- and any client provisioned by hand. They are
-// not subscribers and never will be, so gating them would take statements away
-// from the people who built them.
-//
-// This is also the fail-open value, used when the lookup itself fails. A GHL
-// outage must not read as "your statements are gone" to a paying client; the
-// cost of the opposite error is a brief over-grant during an outage, which is
-// the cheaper mistake by a wide margin.
-const PLAN_WHEN_NOT_SAAS = "control";
+// (plan constants now come from ../../src/plan-policy.js, imported above)
 
 const CACHE_TTL_MS = 60_000;
 const planCache = new Map();
@@ -156,26 +133,18 @@ async function computePlan(env, locationId, load, deps) {
     return await notSaas(env, locationId, deps, `lookup-failed:${err?.status ?? "error"}`);
   }
 
-  const saas = location?.settings?.saasSettings;
-  if (!saas || saas.saasMode !== "activated") {
-    return await notSaas(env, locationId, deps, `saas:${saas?.saasMode ?? "none"}`);
-  }
+  // One shared rule, so this Worker and the invoicing Worker cannot disagree
+  // about what a subscription entitles.
+  const resolved = planFromLocation(location);
 
-  const status = saas.planDetails?.subscriptionStatus ?? null;
-  if (!ENTITLED_STATUSES.has(status)) {
-    return { plan: PLAN_FLOOR, source: `status:${status ?? "none"}`, status };
+  // A "saas:" source means GHL has no active SaaS mode on this account -- the
+  // agency's own, or one provisioned by hand -- which is the only case a demo
+  // override applies to. A LAPSED subscription (source "status:...") is a real
+  // customer and must never be liftable by anything stored.
+  if (resolved.source.startsWith("saas:")) {
+    return await notSaas(env, locationId, deps, resolved.source);
   }
-
-  const productId = saas.planDetails?.productId ?? null;
-  const plan = PLAN_BY_STRIPE_PRODUCT[productId];
-  if (!plan) {
-    // A real subscription on a plan nobody mapped. Falling to the floor denies
-    // a paying client, which they will report within the day. Falling to the
-    // ceiling grants a tier nobody paid for, which is silent and permanent.
-    return { plan: PLAN_FLOOR, source: `unmapped-product:${productId ?? "none"}`, status, productId };
-  }
-
-  return { plan, source: "subscription", status, productId };
+  return resolved;
 }
 
 /**

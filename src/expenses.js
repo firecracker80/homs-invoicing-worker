@@ -22,7 +22,7 @@
 // could never have done because nothing fires for a record that stopped
 // qualifying.
 import { moneyOf, fetchExpenseRecords } from "./manager-pl.js";
-import { planDenial } from "./plan.js";
+import { planAtLeast, planDenial } from "./plan.js";
 import {
   fetchAllObjectRecords, fetchContactName, createObjectRecord, updateObjectRecord,
   fetchAssociations, linkIfPossible,
@@ -481,7 +481,8 @@ export async function handleExpenseApproved(request, env) {
   if (!tenant) return json({ error: `Unknown locationId: ${locationId}` }, 404);
   if (tenant.webhookSecret && secret !== tenant.webhookSecret) return json({ error: "Unauthorized" }, 401);
   // Expense approval is a Report-tier feature (published split). Deny-by-default.
-  const denial = planDenial(tenant, "report", "Expense approval");
+  const gate = await planAtLeast(env, locationId, "report");
+  const denial = planDenial(gate, "Expense approval");
   if (denial) return json(denial.body, denial.status);
   if (!env.LEDGER_DB) return json({ error: "Ledger not configured (LEDGER_DB binding missing)" }, 500);
 

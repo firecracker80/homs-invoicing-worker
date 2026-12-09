@@ -21,7 +21,7 @@
 // is already the materialized split (see ledger.js) -- no split logic gets
 // recomputed here.
 
-import { planDenial } from "./plan.js";
+import { planAtLeast, planDenial } from "./plan.js";
 import {
   queryManagerIncome, fetchExpenseRecords, buildManagerPL,
   fetchCleaningJobs, queryManagerCleaningIncome, queryOwnerPayouts,
@@ -792,7 +792,8 @@ async function handleStatement(request, env, recipient, tokenField) {
   // Statements are a Report-tier feature (published split). Deny-by-default:
   // see plan.js. Checked after auth so an unauthorized caller still learns
   // nothing about which plan the account is on.
-  const denial = planDenial(tenant, "report", `${recipient === "owner" ? "Owner" : "Manager"} statement`);
+  const gate = await planAtLeast(env, locationId, "report");
+  const denial = planDenial(gate, `${recipient === "owner" ? "Owner" : "Manager"} statement`);
   if (denial) return json(denial.body, denial.status);
   if (!env.LEDGER_DB) return json({ error: "Ledger not configured (LEDGER_DB binding missing)" }, 500);
 
@@ -844,7 +845,8 @@ export async function handleManagerPL(request, env) {
   const tenant = await env.TENANTS.get(locationId, { type: "json" });
   if (!tenant) return json({ error: `Unknown locationId: ${locationId}` }, 404);
   if (!statementAuthorized(request, tenant, env, url, "managerReportToken")) return json({ error: "Unauthorized" }, 401);
-  const plDenial = planDenial(tenant, "report", "Manager P&L");
+  const plGate = await planAtLeast(env, locationId, "report");
+  const plDenial = planDenial(plGate, "Manager P&L");
   if (plDenial) return json(plDenial.body, plDenial.status);
   if (!env.LEDGER_DB) return json({ error: "Ledger not configured (LEDGER_DB binding missing)" }, 500);
 

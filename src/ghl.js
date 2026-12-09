@@ -254,3 +254,13 @@ export function findRecordByName(records, nameField, name) {
   const target = String(name).trim().toLowerCase();
   return records.find((r) => String(r.properties?.[nameField] || "").trim().toLowerCase() === target) || null;
 }
+
+// One location, for its saasSettings -- the plan gate's only input. Throws on
+// failure rather than returning null: the caller must be able to tell "this
+// account is not a SaaS customer" from "GHL did not answer", because those two
+// take different fallbacks (control either way today, but for different
+// reasons, and the source string says which).
+export async function fetchLocation(pit, locationId) {
+  const res = await ghlRequest(pit, "GET", `/locations/${encodeURIComponent(locationId)}`);
+  return res?.location || res;
+}

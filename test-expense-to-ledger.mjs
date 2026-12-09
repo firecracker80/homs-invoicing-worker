@@ -192,6 +192,14 @@ function fakeLedger(seed = []) {
   const serve = (status, body) => {
     fetched = [];
     globalThis.fetch = async (url, init) => {
+      // The plan gate reads the account's live subscription before doing any
+      // work. That is a different upstream and is deliberately NOT recorded:
+      // `fetched` exists to assert what this handler does with the EXPENSE
+      // data, and counting the gate's lookup would shift every index.
+      if (String(url).includes("/locations/")) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({
+          location: { settings: { saasSettings: { saasMode: "none" } } } }) };
+      }
       fetched.push({ url: String(url), auth: init?.headers?.Authorization });
       return { ok: status < 400, status, text: async () => JSON.stringify(body) };
     };

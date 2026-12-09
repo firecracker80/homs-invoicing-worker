@@ -123,7 +123,7 @@ function pctToFraction(raw) {
 }
 
 // GHL custom value fieldKey -> { tenantField, transform? }
-import { PLAN_RANK } from "./plan.js";
+import { PLAN_RANK, resolveTenantPlan, clearPlanCache } from "./plan.js";
 
 const FIELD_MAP = {
   wadmin_secret: { tenantField: "adminSecret" },
@@ -486,6 +486,9 @@ export async function handleSetPlan(request, env) {
 
   const previousPlan = tenant.plan ?? null;
   await env.TENANTS.put(locationId, JSON.stringify({ ...tenant, plan: requested }));
+  // Without this the flip is invisible for up to 60s and reads as a broken
+  // switch -- the one thing a demo cannot afford.
+  clearPlanCache();
   return json({ locationId, plan: requested, previousPlan, demoMode: true });
 }
 
@@ -513,9 +516,14 @@ export async function handleGetPlan(request, env) {
   if (!tenant) return json({ error: `Unknown locationId: ${locationId}` }, 404);
   if (!(await adminAuthorized(request, env, tenant))) return json({ error: "Unauthorized" }, 401);
 
+  // The RESOLVED plan, not the stored field: for a paying client that is their
+  // live subscription, and the stored field is not consulted at all.
+  const resolved = await resolveTenantPlan(env, locationId, { tenant });
   return json({
     locationId,
-    plan: tenant.plan ?? null,
+    plan: resolved.plan,
+    source: resolved.source,
+    subscriptionStatus: resolved.status ?? null,
     demoMode: tenant.demoMode === true
   });
 }
