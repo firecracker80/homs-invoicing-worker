@@ -51,9 +51,16 @@ export async function resolveTenantPlan(env, locationId, deps = {}) {
   // This Map lives in ONE isolate. Cloudflare runs many, so the POST that
   // flips the plan and the GET that reads it routinely land in different ones
   // -- clearPlanCache() cannot reach the isolate serving the next request.
-  // Seen live on 2026-12-09: a flip back to control kept returning 402 for
-  // ~15s with /admin/plan already reporting control. Caching the ONE account
-  // a demo runs on buys nothing and makes the switch look broken.
+  // Caching the ONE account a demo runs on buys nothing and can only make the
+  // switch look broken, so it is not cached.
+  //
+  // This is NOT the whole story about staleness, and the first version of this
+  // comment claimed it was. KV is also eventually consistent: measured
+  // 2026-12-09, `wrangler kv key get` returned "operate" while the Worker's
+  // own read of the same key returned "control" in the same second, and
+  // /admin/plan took ~15s to settle. No cache policy removes that. The tell
+  // was arithmetic -- a 60s TTL cannot produce a 15s stale window, so the
+  // cache was never a sufficient explanation.
   if (!deps.noCache && value.source !== "demo-override") {
     cache.set(locationId, { value, expires: now + CACHE_TTL_MS });
   }

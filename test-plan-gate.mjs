@@ -209,8 +209,9 @@ const resolve = (tenant, location, extra = {}) => {
   // A demo override must NOT be cached. The cache is per-isolate, so the POST
   // that flips the plan and the GET that reads it often land in different
   // isolates and clearPlanCache() cannot reach the one serving the next
-  // request. Seen live 2026-12-09: a flip back to control kept 402-ing for
-  // ~15s while /admin/plan already reported control.
+  // request. (KV's own eventual consistency is a SEPARATE and larger source of
+  // staleness -- see the note in src/plan.js. This case pins the cache half,
+  // which is the half code can control.)
   const cache = new Map();
   const demoTenant = { ghlPit: "pit", plan: "operate", demoMode: true };
   let calls = 0;
