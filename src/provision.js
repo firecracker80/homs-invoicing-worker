@@ -123,6 +123,8 @@ function pctToFraction(raw) {
 }
 
 // GHL custom value fieldKey -> { tenantField, transform? }
+import { PLAN_RANK } from "./plan.js";
+
 const FIELD_MAP = {
   wadmin_secret: { tenantField: "adminSecret" },
   wbrand_name: { tenantField: "brandName" },
@@ -429,4 +431,60 @@ export async function handleProvisionTenant(request, env) {
 
   await env.TENANTS.put(locationId, JSON.stringify(finalTenant));
   return json({ dryRun: false, locationId, written: finalTenant, mappedFromCustomValues: mapped, unmappedCustomValues: unmapped, blankCustomValues: blank, skippedSensitive, warnings, ...(missingRequired.length ? { missingRequired } : {}), ...(feeDerived ? { processingFeeDerived: feeDerived } : {}), ...(strategyDerived ? { invoiceStrategyDerived: strategyDerived } : {}), mergedWithExisting: Boolean(existing) });
+}
+
+// --- demo plan switch ------------------------------------------------------
+// POST /admin/set-plan   ?locationId=...&plan=operate|report|control
+//
+// Flips a tenant's plan in KV directly, so DEMO-HOMS can be shown on all three
+// tiers in one sitting. The alternative -- editing wplan in GHL and
+// re-provisioning between each tier -- is too slow to do in front of someone.
+//
+// Two guards, because this writes entitlement:
+//   1. Admin secret, same as /cancel and /reconcile.
+//   2. The tenant record must carry demoMode: true. A real client's plan cannot
+//      be flipped by this route even by someone holding the admin secret --
+//      their plan only moves through provisioning, from what they bought.
+//
+// demoMode lives in KV and NOT as a GHL custom value on purpose: a wdemo_mode
+// custom value in DEMO-HOMS would travel in the snapshot and land switched-on
+// in every client account built from it. KV records are per-account and do not
+// travel.
+//
+// POST only: it writes, and a GET that writes is the kind of thing a link
+// preview or a retry-on-timeout fires by accident.
+export async function handleSetPlan(request, env) {
+  const url = new URL(request.url);
+  let body = {};
+  try { body = await request.json(); } catch { /* query-string form is fine */ }
+
+  const locationId = url.searchParams.get("locationId") || body.locationId;
+  const requested = String(url.searchParams.get("plan") ?? body.plan ?? "").trim().toLowerCase();
+  if (!locationId) return json({ error: "locationId is required" }, 400);
+
+  const tenant = await env.TENANTS.get(locationId, { type: "json" });
+  if (!tenant) return json({ error: `Unknown locationId: ${locationId}` }, 404);
+  if (!(await adminAuthorized(request, env, tenant))) return json({ error: "Unauthorized" }, 401);
+
+  // After auth, so an unauthorized caller cannot use this to discover which
+  // accounts are demos.
+  if (tenant.demoMode !== true) {
+    return json({
+      error: "not_a_demo_tenant",
+      locationId,
+      message: "This route only moves the plan on a tenant flagged demoMode. A real account's plan comes from provisioning, from what they bought."
+    }, 403);
+  }
+
+  if (!Object.prototype.hasOwnProperty.call(PLAN_RANK, requested)) {
+    return json({
+      error: "unknown_plan",
+      given: requested || null,
+      allowed: Object.keys(PLAN_RANK)
+    }, 400);
+  }
+
+  const previousPlan = tenant.plan ?? null;
+  await env.TENANTS.put(locationId, JSON.stringify({ ...tenant, plan: requested }));
+  return json({ locationId, plan: requested, previousPlan, demoMode: true });
 }

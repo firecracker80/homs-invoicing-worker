@@ -12,7 +12,7 @@ import { resolveDraftInvoiceId, enrichAndSendInvoice, invoiceHasWorkerLines } fr
 // working; an older one whose invoice GHL still shows as a draft died part-way.
 const CLAIM_STALE_MS = 2 * 60 * 1000;
 import { handleOwnerStatement, handleManagerStatement, handleManagerPL, handleReconcile } from "./reports.js";
-import { handleProvisionTenant } from "./provision.js";
+import { handleProvisionTenant, handleSetPlan } from "./provision.js";
 import { handleSeedWebhooks } from "./webhook-seed.js";
 import { handleResyncGhl } from "./ledger.js";
 
@@ -475,6 +475,10 @@ export default {
       // Finishes a GHL object write that did not complete. POST only: it
       // writes, and a GET that writes is the kind of thing a link preview or a
       // retry-on-timeout fires by accident.
+      // Flips a demo tenant's plan in KV so all three tiers can be shown in one
+      // sitting. Admin-gated AND refused unless the record carries demoMode.
+      if (url.pathname === "/admin/set-plan" && request.method === "POST")
+        return handleSetPlan(request, env);
       if (url.pathname === "/admin/resync-ghl" && request.method === "POST")
         return handleResyncGhl(request, env);
       return json({ error: "Not found" }, 404);

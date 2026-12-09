@@ -9,6 +9,7 @@
 import assert from "node:assert";
 import { planOf, planAllows, planDenial } from "./src/plan.js";
 import { handleOwnerStatement } from "./src/reports.js";
+import { handleSetPlan } from "./src/provision.js";
 
 {
   assert.equal(planOf({ plan: "report" }), "report", "a known plan reads back");
@@ -76,6 +77,89 @@ const callStatement = (tenant, token) =>
   const res = await callStatement({ ownerReportToken: "tok", plan: "report" }, "wrong");
   assert.equal(res.status, 401, "a bad token is 401, not a plan hint");
   console.log("7) auth precedes the plan check, so refusals leak no billing state");
+}
+
+// --- the demo plan switch --------------------------------------------------
+// DEMO-HOMS has to be shown on all three tiers in one sitting, so the plan has
+// to move without a GHL edit and a re-provision between each one. Because this
+// route writes entitlement, the case that matters is that it REFUSES a tenant
+// that is not flagged as a demo, even when the caller holds the admin secret.
+const ADMIN = "adm-secret";
+const kvFor = (tenant) => {
+  const store = { L1: JSON.stringify(tenant) };
+  return {
+    store,
+    TENANTS: {
+      get: async (k, o) => (store[k] ? (o?.type === "json" ? JSON.parse(store[k]) : store[k]) : null),
+      put: async (k, v) => { store[k] = v; }
+    }
+  };
+};
+const setPlan = (kv, plan, secret = ADMIN) =>
+  handleSetPlan(
+    new Request(`https://w.example/admin/set-plan?locationId=L1&plan=${plan}`, {
+      method: "POST", headers: secret ? { "X-Admin-Secret": secret } : {}
+    }),
+    { TENANTS: kv.TENANTS, ADMIN_SECRET: ADMIN }
+  );
+
+{
+  const kv = kvFor({ demoMode: true, plan: "operate" });
+  const res = await setPlan(kv, "control", null);
+  assert.equal(res.status, 401, "no admin secret, no plan change");
+  assert.equal(JSON.parse(kv.store.L1).plan, "operate", "and nothing was written");
+  console.log("8) the demo switch needs the admin secret");
+}
+
+{
+  // The guard that protects a paying account.
+  const kv = kvFor({ plan: "operate" });
+  const res = await setPlan(kv, "control");
+  assert.equal(res.status, 403, "a non-demo tenant is refused even WITH the admin secret");
+  assert.equal((await res.json()).error, "not_a_demo_tenant");
+  assert.equal(JSON.parse(kv.store.L1).plan, "operate", "their plan is untouched");
+  console.log("9) a real account's plan cannot be flipped by the demo switch");
+}
+
+{
+  const kv = kvFor({ demoMode: true, plan: "operate" });
+  const res = await setPlan(kv, "pro");
+  assert.equal(res.status, 400, "an unrecognized plan is rejected, not guessed");
+  assert.deepEqual((await res.json()).allowed, ["operate", "report", "control"]);
+  assert.equal(JSON.parse(kv.store.L1).plan, "operate", "and nothing was written");
+  console.log("10) an unknown plan name is refused rather than snapped to a tier");
+}
+
+{
+  // Not a defect, but it surprises: "+" in a query string decodes to a space,
+  // so ?plan=Report+ arrives as "Report " and trims to a valid "report". Worth
+  // pinning so it is not rediscovered as the gate being lax about tier names.
+  const kv = kvFor({ demoMode: true, plan: "operate" });
+  const res = await setPlan(kv, "Report+");
+  assert.equal(res.status, 200, "?plan=Report+ is received as 'Report ', which trims to report");
+  assert.equal((await res.json()).plan, "report");
+  console.log("10b) a trailing + is a URL-encoded space, not a tier suffix");
+}
+
+{
+  const kv = kvFor({ demoMode: true, plan: "operate", ownerReportToken: "tok" });
+  const ask = () => handleOwnerStatement(
+    new Request("https://w.example/reports/owner-statement?locationId=L1&token=tok"),
+    { TENANTS: kv.TENANTS });
+
+  let res = await ask();
+  assert.equal(res.status, 402, "on Operate the demo account is refused the statement");
+
+  const flip = await setPlan(kv, "control");
+  assert.equal(flip.status, 200, "the switch works on a demo tenant");
+  const flipBody = await flip.json();
+  assert.equal(flipBody.plan, "control");
+  assert.equal(flipBody.previousPlan, "operate", "and it reports what it moved from");
+
+  res = await ask();
+  assert.notEqual(res.status, 402, "after the flip the same request is no longer refused");
+  assert.match((await res.json()).error, /Ledger not configured/, "it reached the next check");
+  console.log("11) flipping the demo tenant Operate -> Control changes what the same request gets");
 }
 
 console.log("\nplan gate: all cases passed");
