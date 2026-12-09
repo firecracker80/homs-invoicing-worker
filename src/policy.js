@@ -345,8 +345,8 @@ const NOTE_TEXT = {
     // was both a phrase Yari has banned from guest-facing copy and factually
     // untrue. This states what is CHARGED, which the note can always promise
     // accurately without knowing the fee.
-    grace: (h) => "Cancel within " + h + " hours of booking and the stay is not charged.",
-    graceMin: (d) => " Applies when you book at least " + d + " days before check-in.",
+    grace: (h) => "Cancel within " + h + " hours of confirmation and the stay is not charged.",
+    graceMin: (d) => " Applies when you confirm at least " + d + " days before check-in.",
     freeUntil: (d) => "Free cancellation until " + d + " days before check-in.",
     pctInside: (p) => " After that, " + p + "% of the nights not used is kept.",
     noticeAfter: (n) => " Once the stay has begun, " + n + " nights' notice is required.",
@@ -358,15 +358,15 @@ const NOTE_TEXT = {
     none: "No cancellation terms are recorded for this booking.",
   },
   es: {
-    grace: (h) => "Cancela dentro de " + h + " horas de la reserva y no se cobra la estadia.",
-    graceMin: (d) => " Aplica si reservas al menos " + d + " dias antes de la llegada.",
-    freeUntil: (d) => "Cancelacion gratis hasta " + d + " dias antes de la llegada.",
-    pctInside: (p) => " Despues de eso se retiene el " + p + "% de las noches no usadas.",
-    noticeAfter: (n) => " Una vez iniciada la estadia se requiere aviso de " + n + " noches.",
-    checkedIn: "Despues de la llegada se cobra la estadia completa.",
-    longStayFrom: (n) => "Para estadias de " + n + " noches o mas: ",
-    fee: "La comision de procesamiento no se reembolsa.",
-    none: "Esta reserva no tiene terminos de cancelacion registrados.",
+    grace: (h) => "Cancela dentro de " + h + " horas de la confirmación y no se cobra la estadía.",
+    graceMin: (d) => " Aplica si confirmas al menos " + d + " días antes de la llegada.",
+    freeUntil: (d) => "Cancelación gratis hasta " + d + " días antes de la llegada.",
+    pctInside: (p) => " Después de eso se retiene el " + p + "% de las noches no usadas.",
+    noticeAfter: (n) => " Una vez iniciada la estadía se requiere aviso de " + n + " noches.",
+    checkedIn: "Después de la llegada se cobra la estadía completa.",
+    longStayFrom: (n) => "Para estadías de " + n + " noches o más: ",
+    fee: "La comisión de procesamiento no se reembolsa.",
+    none: "Esta reserva no tiene términos de cancelación registrados.",
   },
 };
 

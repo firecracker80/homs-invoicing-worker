@@ -165,10 +165,10 @@ const book = (nights, sentence, language) => {
   // is a valid configuration. The 48-hour band grace is covered in full by
   // test-band-grace-window.mjs.
   assert.ok(/Cancela dentro de 24 horas/.test(es), "es-DO grace: " + es);
-  assert.ok(es.includes("28 noches o mas"), "es-DO threshold");
+  assert.ok(es.includes("28 noches o más"), "es-DO threshold");
   assert.ok(es.includes("20%"), "es-DO share");
   // One language per sentence -- a mixed note reads as a mistake to both.
-  for (const word of ["Free", "nights", "check-in", "hours of booking"]) {
+  for (const word of ["Free", "nights", "check-in", "hours of confirmation"]) {
     assert.ok(!es.includes(word), "the Spanish note contains no English: " + word);
   }
   for (const word of ["Cancela", "noches", "llegada"]) {
@@ -199,7 +199,7 @@ const book = (nights, sentence, language) => {
   const withFee = describeCancellationPolicy(p, "en-US", 60, { hasProcessingFee: true });
   assert.ok(/processing fee is not refunded/i.test(withFee), "the fee is disclosed: " + withFee);
   const esFee = describeCancellationPolicy(p, "es-DO", 60, { hasProcessingFee: true });
-  assert.ok(/comision de procesamiento no se reembolsa/i.test(esFee), esFee);
+  assert.ok(/comisión de procesamiento no se reembolsa/i.test(esFee), esFee);
 
   // an account with NO processing fee is not told about one
   const noFee = describeCancellationPolicy(p, "en-US", 60, { hasProcessingFee: false });
