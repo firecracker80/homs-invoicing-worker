@@ -171,4 +171,72 @@ for (const dead of ["canceled", "past_due", "unpaid", "incomplete", "incomplete_
   assert.ok(body.error.includes("Owner statement"), "names the feature that was refused");
 }
 
+// --- the demo override ------------------------------------------------------
+// The agency's own accounts (HOMS, DEMO-HOMS) are pinned to control because
+// they are not subscribers. Right every day except a demo, when the point is to
+// show a prospect what Operate sees. The invoicing Worker holds the switch, so
+// one flip moves both gates.
+const notSaasLoc = { id: "L1", settings: { saasSettings: { saasMode: "none" } } };
+const demoOpts = (body, spy) => ({
+  fetchLocation: stub(notSaasLoc),
+  noCache: true,
+  fetchDemoPlan: async (lid) => { spy?.push(lid); return body; },
+});
+
+{
+  const r = await resolvePlan(envWith(), "L1", demoOpts({ demoMode: true, plan: "operate" }));
+  assert.equal(r.plan, "operate", "a demo account can be shown as Operate");
+  assert.equal(r.source, "demo-override");
+  assert.equal(r.notSaasSource, "saas:none", "and it still records why it was not SaaS");
+
+  const g = await planAtLeast(envWith(), "L1", "report", demoOpts({ demoMode: true, plan: "operate" }));
+  assert.equal(g.ok, false, "so the statements tab is refused during the demo");
+}
+
+{
+  const r = await resolvePlan(envWith(), "L1", demoOpts({ demoMode: true, plan: "control" }));
+  assert.equal(r.plan, "control", "and flipped back up without a redeploy");
+  const g = await planAtLeast(envWith(), "L1", "report", demoOpts({ demoMode: true, plan: "control" }));
+  assert.equal(g.ok, true, "statements return");
+}
+
+{
+  // The guard: a record that is not flagged demoMode changes nothing.
+  const r = await resolvePlan(envWith(), "L1", demoOpts({ demoMode: false, plan: "operate" }));
+  assert.equal(r.plan, "control", "without demoMode the account stays on the not-SaaS value");
+  assert.equal(r.source, "saas:none");
+}
+
+{
+  // A plan name the dashboard does not know is ignored rather than trusted.
+  const r = await resolvePlan(envWith(), "L1", demoOpts({ demoMode: true, plan: "enterprise" }));
+  assert.equal(r.plan, "control", "an unknown plan from the Worker is not honoured");
+}
+
+{
+  // Fail open, exactly as before. A demo convenience must not become a new way
+  // for the dashboard to go dark.
+  const r = await resolvePlan(envWith(), "L1", {
+    fetchLocation: stub(notSaasLoc), noCache: true,
+    fetchDemoPlan: async () => { throw new Error("worker unreachable"); },
+  });
+  assert.equal(r.plan, "control", "the Worker being down leaves statements working");
+  assert.equal(r.source, "saas:none");
+}
+
+{
+  // The case that protects every paying client: a real subscription never
+  // consults the override at all, so nothing stored anywhere can raise or
+  // lower what they bought.
+  const spy = [];
+  const r = await resolvePlan(envWith(), "L1", {
+    fetchLocation: stub(saasLocation("prod_Vex1k1bjvv40dI")),
+    noCache: true,
+    fetchDemoPlan: async (lid) => { spy.push(lid); return { demoMode: true, plan: "control" }; },
+  });
+  assert.equal(r.plan, "operate", "the subscription still decides");
+  assert.equal(r.source, "subscription");
+  assert.deepEqual(spy, [], "and the demo override was never consulted");
+}
+
 console.log("PASS — plan read live from the subscription: tiers, dead statuses, fail-open, unmapped products, cache TTL, 403 shape");

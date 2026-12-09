@@ -11,6 +11,7 @@
 // Note there is deliberately NO `plan` field here. See the plan gate below.
 
 import { fetchLocation } from "./ghl.js";
+import { invoicingFetch } from "./invoicing.js";
 
 export async function getTenant(env, locationId) {
   if (!locationId) return null;
@@ -105,24 +106,59 @@ export async function resolvePlan(env, locationId, deps = {}) {
   return value;
 }
 
+
+// A demo override, and ONLY for accounts this Worker's own lookup already
+// decided are not SaaS customers -- the agency's own (HOMS, DEMO-HOMS) and any
+// hand-provisioned account. Those are pinned to PLAN_WHEN_NOT_SAAS, which is
+// right every day except a demo, when the entire point is to show a prospect
+// what an Operate client sees and what upgrading adds.
+//
+// The invoicing Worker holds the switch (POST /admin/set-plan, which refuses
+// any record not flagged demoMode), so there is ONE place to flip a tier and
+// both gates move together. A paying client never reaches this code: their plan
+// comes from their subscription and nothing stored can raise or lower it.
+//
+// Fails open to PLAN_WHEN_NOT_SAAS on any error, exactly as before -- a demo
+// convenience must not become a new way for the dashboard to go dark.
+async function demoOverride(env, locationId, deps) {
+  const ask = deps.fetchDemoPlan ?? (async () => {
+    const res = await invoicingFetch(env, "/admin/plan", { query: { locationId } });
+    return res.ok ? await res.json() : null;
+  });
+  try {
+    const body = await ask(locationId);
+    if (body?.demoMode === true && PLANS.includes(body.plan)) {
+      return { plan: body.plan, source: "demo-override", notSaasSource: null };
+    }
+  } catch {
+    // fall through
+  }
+  return null;
+}
+
+async function notSaas(env, locationId, deps, source) {
+  const demo = await demoOverride(env, locationId, deps);
+  return demo ? { ...demo, notSaasSource: source } : { plan: PLAN_WHEN_NOT_SAAS, source };
+}
+
 async function computePlan(env, locationId, load, deps) {
   const tenant = deps.tenant ?? (await getTenant(env, locationId));
-  if (!tenant) return { plan: PLAN_WHEN_NOT_SAAS, source: "no-tenant-record" };
+  if (!tenant) return await notSaas(env, locationId, deps, "no-tenant-record");
 
   const pit = resolvePit(env, tenant);
-  if (!pit) return { plan: PLAN_WHEN_NOT_SAAS, source: "no-pit" };
+  if (!pit) return await notSaas(env, locationId, deps, "no-pit");
 
   let location;
   try {
     location = await load(pit, locationId);
   } catch (err) {
     // Fail OPEN. See PLAN_WHEN_NOT_SAAS.
-    return { plan: PLAN_WHEN_NOT_SAAS, source: `lookup-failed:${err?.status ?? "error"}` };
+    return await notSaas(env, locationId, deps, `lookup-failed:${err?.status ?? "error"}`);
   }
 
   const saas = location?.settings?.saasSettings;
   if (!saas || saas.saasMode !== "activated") {
-    return { plan: PLAN_WHEN_NOT_SAAS, source: `saas:${saas?.saasMode ?? "none"}` };
+    return await notSaas(env, locationId, deps, `saas:${saas?.saasMode ?? "none"}`);
   }
 
   const status = saas.planDetails?.subscriptionStatus ?? null;

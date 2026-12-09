@@ -488,3 +488,34 @@ export async function handleSetPlan(request, env) {
   await env.TENANTS.put(locationId, JSON.stringify({ ...tenant, plan: requested }));
   return json({ locationId, plan: requested, previousPlan, demoMode: true });
 }
+
+// --- plan lookup -----------------------------------------------------------
+// GET /admin/plan?locationId=...  ->  { locationId, plan, demoMode }
+//
+// Exists for the dashboard, which runs its own plan gate resolved LIVE from the
+// client's Stripe subscription -- a better source than a stored field, with no
+// sync step to drift. But that resolution hard-wires the agency's own accounts
+// (HOMS, DEMO-HOMS) to "control", because they are not subscribers and never
+// will be. Correct for every day except a demo, when the whole point is to show
+// what an Operate client sees.
+//
+// So the dashboard asks here, and only for accounts its own lookup said are not
+// SaaS customers. A paying client's path is untouched: their plan still comes
+// from their subscription, and nothing stored here can raise or lower it.
+//
+// Admin-gated: this reports what an account is entitled to.
+export async function handleGetPlan(request, env) {
+  const url = new URL(request.url);
+  const locationId = url.searchParams.get("locationId");
+  if (!locationId) return json({ error: "locationId is required" }, 400);
+
+  const tenant = await env.TENANTS.get(locationId, { type: "json" });
+  if (!tenant) return json({ error: `Unknown locationId: ${locationId}` }, 404);
+  if (!(await adminAuthorized(request, env, tenant))) return json({ error: "Unauthorized" }, 401);
+
+  return json({
+    locationId,
+    plan: tenant.plan ?? null,
+    demoMode: tenant.demoMode === true
+  });
+}

@@ -12,7 +12,7 @@ import { resolveDraftInvoiceId, enrichAndSendInvoice, invoiceHasWorkerLines } fr
 // working; an older one whose invoice GHL still shows as a draft died part-way.
 const CLAIM_STALE_MS = 2 * 60 * 1000;
 import { handleOwnerStatement, handleManagerStatement, handleManagerPL, handleReconcile } from "./reports.js";
-import { handleProvisionTenant, handleSetPlan } from "./provision.js";
+import { handleProvisionTenant, handleSetPlan, handleGetPlan } from "./provision.js";
 import { handleSeedWebhooks } from "./webhook-seed.js";
 import { handleResyncGhl } from "./ledger.js";
 
@@ -477,6 +477,9 @@ export default {
       // retry-on-timeout fires by accident.
       // Flips a demo tenant's plan in KV so all three tiers can be shown in one
       // sitting. Admin-gated AND refused unless the record carries demoMode.
+      // Read-only; the dashboard uses it to honour a demo override.
+      if (url.pathname === "/admin/plan" && request.method === "GET")
+        return handleGetPlan(request, env);
       if (url.pathname === "/admin/set-plan" && request.method === "POST")
         return handleSetPlan(request, env);
       if (url.pathname === "/admin/resync-ghl" && request.method === "POST")

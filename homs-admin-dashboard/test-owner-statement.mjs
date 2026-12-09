@@ -42,6 +42,12 @@ const serveWorker = (status, body) => {
     // proxying. That is a different upstream from the invoicing Worker and must
     // not be counted as one -- `seen` exists to catch the statement being
     // fetched twice, and would stop catching it if this leaked in.
+    // Same reasoning for the demo-override lookup: it is the plan gate asking
+    // the invoicing Worker whether this is a demo account, not a second fetch
+    // of the statement, and counting it would stop `seen` catching that.
+    if (String(url).includes("/admin/plan")) {
+      return { ok: true, status: 200, json: async () => ({ demoMode: false, plan: null }) };
+    }
     if (String(url).includes("/locations/")) {
       return {
         ok: true, status: 200,
