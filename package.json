@@ -3,8 +3,9 @@
   "type": "module",
   "scripts": {
     "test": "node run-tests.mjs",
-    "deploy": "wrangler deploy",
-    "test:all": "node run-tests.mjs --all"
+    "deploy": "node scripts/stamp-deploy.mjs",
+    "test:all": "node run-tests.mjs --all",
+    "deploy:raw": "wrangler deploy"
   },
   "dependencies": {
     "esbuild": "^0.28.1"

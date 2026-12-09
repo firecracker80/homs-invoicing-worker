@@ -433,6 +433,21 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     try {
+      // Which commit is actually serving. Cloudflare records no commit against a
+      // version (every one reads `Source: version_upload`, empty Tag/Message), so
+      // before this route "is commit X deployed?" could only be answered by
+      // comparing a push timestamp to a deploy timestamp -- inference, not proof.
+      // GIT_SHA is injected at deploy time by scripts/stamp-deploy.mjs; a deploy
+      // by any other route reports "unstamped" rather than a stale SHA, because a
+      // confidently wrong answer here is worse than no answer.
+      // The repo is public and this is a short SHA, so it is not gated.
+      if (request.method === "GET" && url.pathname === "/version")
+        return json({
+          sha: env.GIT_SHA || "unstamped",
+          dirty: env.GIT_DIRTY === "true" || undefined,
+          builtAt: env.BUILT_AT || undefined,
+          hint: env.GIT_SHA ? undefined : "Deployed without the stamp - use `npm run deploy`."
+        });
       if (request.method === "POST" && url.pathname === "/booking-created")
         return handleBookingCreated(request, env);
       if (request.method === "POST" && url.pathname === "/ghl-invoice-paid")
