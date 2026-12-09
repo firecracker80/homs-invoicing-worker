@@ -111,7 +111,7 @@ const rows = [
     booking_id: "BK-ES", amount_minor: 4830, description: null, created_at: "2026-09-30T02:00:00.000Z" },
 ];
 const envWith = (tenant) => ({
-  TENANTS: { get: async () => ({ brandName: "Casa Bonita", currency: "USD", ownerReportToken: "tok", managerReportToken: "mtok", ...tenant }) },
+  TENANTS: { get: async () => ({ plan: "report", brandName: "Casa Bonita", currency: "USD", ownerReportToken: "tok", managerReportToken: "mtok", ...tenant }) },
   LEDGER_DB: { prepare: () => ({ bind: () => ({ all: async () => ({ results: rows }) }) }) },
 });
 const render = async (qs, tenant = {}, handler = handleOwnerStatement, token = "tok") =>

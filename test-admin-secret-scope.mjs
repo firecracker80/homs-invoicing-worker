@@ -24,7 +24,7 @@ const TENANT_SECRET = "tenant-own-secret";
 const GLOBAL_SECRET = "operator-global-secret";
 
 const envFor = (tenant, env = {}) => ({
-  TENANTS: { get: async () => ({ brandName: "B", currency: "USD", ghlPit: "pit", ...tenant }) },
+  TENANTS: { get: async () => ({ plan: "report", brandName: "B", currency: "USD", ghlPit: "pit", ...tenant }) },
   LEDGER_DB: {
     prepare: (sql) => ({
       bind: () => ({

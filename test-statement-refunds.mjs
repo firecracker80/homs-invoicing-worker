@@ -87,7 +87,7 @@ const rows = [
     created_at: "2026-09-30T03:00:00.000Z" },
 ];
 const envWith = (tenant) => ({
-  TENANTS: { get: async () => ({ brandName: "Casa Bonita", currency: "USD", managerReportToken: "tok", ...tenant }) },
+  TENANTS: { get: async () => ({ plan: "report", brandName: "Casa Bonita", currency: "USD", managerReportToken: "tok", ...tenant }) },
   LEDGER_DB: { prepare: () => ({ bind: () => ({ all: async () => ({ results: rows }) }) }) },
 });
 const render = async (tenant) =>

@@ -201,7 +201,7 @@ function fakeLedger(seed = []) {
   const env = (tenant = {}) => {
     db = fakeLedger();
     return {
-      TENANTS: { get: async () => ({ brandName: "B", currency: "USD", ghlPit: "pit", ...tenant }) },
+      TENANTS: { get: async () => ({ plan: "report", brandName: "B", currency: "USD", ghlPit: "pit", ...tenant }) },
       LEDGER_DB: db,
     };
   };
@@ -321,7 +321,7 @@ function fakeLedger(seed = []) {
   globalThis.fetch = async () => ({ ok: false, status: 404, text: async () => '{"message":"not found"}' });
   const res = await handleExpenseApproved(
     new Request("https://w.dev/ghl-expense-approved", { method: "POST", body: JSON.stringify({ locationId: "L1" }) }),
-    { TENANTS: { get: async () => ({ ghlPit: "pit" }) }, LEDGER_DB: fakeLedger() });
+    { TENANTS: { get: async () => ({ plan: "report", ghlPit: "pit" }) }, LEDGER_DB: fakeLedger() });
   assert.strictEqual(res.status, 200);
   assert.strictEqual((await res.json()).skipped, "no_expenses_object");
   console.log("9) An account without the Expenses object answers 200, not a failed workflow run");
@@ -431,7 +431,7 @@ function fakeLedger(seed = []) {
     }),
     {
       TENANTS: {
-        get: async () => ({
+        get: async () => ({ plan: "report",
           ghlPit: "pit", ownerName: "Account Owner",
           propertyOwnerNames: { "Casa Bonita": "Carlos Mendoza" },
         }),
@@ -541,7 +541,7 @@ function fakeLedger(seed = []) {
   const db = fakeLedger();
   await handleExpenseApproved(
     new Request("https://w.dev/ghl-expense-approved", { method: "POST", body: JSON.stringify({ locationId: "L1" }) }),
-    { TENANTS: { get: async () => ({ ghlPit: "pit", ownerName: "Account Owner" }) }, LEDGER_DB: db });
+    { TENANTS: { get: async () => ({ plan: "report", ghlPit: "pit", ownerName: "Account Owner" }) }, LEDGER_DB: db });
 
   assert.strictEqual(db.rows.get("x1").recipientName, "Carlos Mendoza", "built from firstName + lastName");
   assert.strictEqual(db.rows.get("x2").recipientName, "Elena Marchetti", "or from name, whichever the contact has");
@@ -561,7 +561,7 @@ function fakeLedger(seed = []) {
   const db2 = fakeLedger();
   await handleExpenseApproved(
     new Request("https://w.dev/ghl-expense-approved", { method: "POST", body: JSON.stringify({ locationId: "L1" }) }),
-    { TENANTS: { get: async () => ({ ghlPit: "pit", ownerName: "Account Owner" }) }, LEDGER_DB: db2 });
+    { TENANTS: { get: async () => ({ plan: "report", ghlPit: "pit", ownerName: "Account Owner" }) }, LEDGER_DB: db2 });
   assert.strictEqual(db2.rows.size, 2, "the rows still post -- the cost is never dropped");
   assert.strictEqual(db2.rows.get("x1").recipientName, null,
     "unattributed, because the account has two owners and this one could not be read");

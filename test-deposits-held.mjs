@@ -54,7 +54,7 @@ function makeD1(ledger) {
   };
 }
 
-const TENANT = { brandName: "Casa Bonita", adminSecret: "admin-secret", statementLocale: "en" };
+const TENANT = { plan: "report", brandName: "Casa Bonita", adminSecret: "admin-secret", statementLocale: "en" };
 const kv = {
   async get(k, o) { return k === "L1" ? (o?.type === "json" ? TENANT : JSON.stringify(TENANT)) : null; },
 };

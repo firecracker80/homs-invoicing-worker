@@ -71,7 +71,7 @@ function makeD1(ledger) {
   };
 }
 
-const TENANT = { brandName: "Casa Bonita", adminSecret: "s", statementLocale: "en", currency: "USD" };
+const TENANT = { plan: "report", brandName: "Casa Bonita", adminSecret: "s", statementLocale: "en", currency: "USD" };
 const kv = { async get(k, o) { return k === "L1" ? (o?.type === "json" ? TENANT : JSON.stringify(TENANT)) : null; } };
 
 const row = (entry_type, category, amount, currency, exchange_rate = null) => ({

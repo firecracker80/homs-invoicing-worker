@@ -110,7 +110,7 @@ const run = (rows) => queryOwnerPayouts(db(rows), "LOC", "2026-09-01T00:00:00.00
     }),
   };
   const envFor = (tenant) => ({
-    TENANTS: { get: async () => ({ brandName: "Casa Bonita", currency: "USD", managerReportToken: "t", ghlPit: "pit", ...tenant }) },
+    TENANTS: { get: async () => ({ plan: "report", brandName: "Casa Bonita", currency: "USD", managerReportToken: "t", ghlPit: "pit", ...tenant }) },
     LEDGER_DB,
   });
   const render = async (tenant) => (await handleManagerPL(

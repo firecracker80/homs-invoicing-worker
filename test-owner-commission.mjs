@@ -14,7 +14,7 @@ import { handleOwnerStatement } from "./src/reports.js";
 
 const LOC = "L1";
 const TOKEN = "owner-token";
-const TENANT = { brandName: "Casa Bonita", currency: "USD", ownerPct: 0.85, ownerReportToken: TOKEN };
+const TENANT = { plan: "report", brandName: "Casa Bonita", currency: "USD", ownerPct: 0.85, ownerReportToken: TOKEN };
 
 // Ledger rows, as the two queries in queryStatement would return them.
 // amount_minor because that is how the table stores money.
@@ -224,7 +224,7 @@ console.log("11) a manager statement is unchanged -- no commission fields on it"
   const { handleManagerStatement } = await import("./src/reports.js");
   const res = await handleManagerStatement(
     new Request(`https://w.test/reports/manager-statement?locationId=${LOC}&token=mgr&format=json&period=all`),
-    { TENANTS: { get: async () => ({ ...TENANT, managerReportToken: "mgr" }) },
+    { TENANTS: { get: async () => ({ plan: "report", ...TENANT, managerReportToken: "mgr" }) },
       LEDGER_DB: makeDb({ owner: AMARILLA, commissionMinor: 66450 }) });
   const body = await res.json();
   assert.strictEqual(body.managerCommission, undefined, "the manager's own cut is not a deduction from the manager");

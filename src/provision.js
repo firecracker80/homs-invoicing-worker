@@ -142,6 +142,12 @@ const FIELD_MAP = {
   wghl_reschedule_url: { tenantField: "ghlRescheduleUrl" },
   wlocale: { tenantField: "locale" },
   wmanager: { tenantField: "managerName" },
+  // Which HOMS plan the account is on: operate | report | control. Read by
+  // plan.js to gate statements, the P&L view and expense approval. No
+  // transform on purpose -- plan.js treats anything it does not recognize as
+  // absent, and absent is refused, so a typo here fails closed rather than
+  // being guessed into the nearest tier.
+  wplan: { tenantField: "plan" },
   wowner_revenue_split: { tenantField: "ownerPct", transform: pctToFraction },
   // The account's own processing-fee rate. Set here, it WINS over
   // deriveProcessingFeePct, which already stands aside for an explicit value

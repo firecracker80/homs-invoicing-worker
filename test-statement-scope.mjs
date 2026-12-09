@@ -158,7 +158,7 @@ const unlinkedFor = async (bookingSource) => {
       booking_id: "BK-LBL", amount_minor: 4830, description: null, created_at: "2026-09-30T02:00:00.000Z" },
   ];
   const env = {
-    TENANTS: { get: async () => ({ brandName: "Casa Bonita", currency: "USD", ownerReportToken: "tok" }) },
+    TENANTS: { get: async () => ({ plan: "report", brandName: "Casa Bonita", currency: "USD", ownerReportToken: "tok" }) },
     LEDGER_DB: { prepare: () => ({ bind: () => ({ all: async () => ({ results: rows }) }) }) },
   };
   const res = await handleOwnerStatement(

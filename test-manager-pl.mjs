@@ -257,7 +257,7 @@ const approved = { review_status: "approved", paid_on: "2026-09-10", category: "
 
   const env = {
     TENANTS: {
-      get: async () => ({
+      get: async () => ({ plan: "report",
         brandName: "Casa Bonita", currency: "USD",
         managerReportToken: "mtok", ownerReportToken: "otok",
         adminSecret: "adm", ghlPit: "pit",
@@ -314,7 +314,7 @@ const approved = { review_status: "approved", paid_on: "2026-09-10", category: "
     } : {}),
   });
   const env = {
-    TENANTS: { get: async () => ({ brandName: "B", currency: "USD", managerReportToken: "t", ghlPit: "pit" }) },
+    TENANTS: { get: async () => ({ plan: "report", brandName: "B", currency: "USD", managerReportToken: "t", ghlPit: "pit" }) },
     LEDGER_DB: { prepare: () => ({ bind: () => ({ all: async () => ({ results: [{ currency: "USD", total_minor: 50000, n: 1 }] }) }) }) },
   };
   // Windowed, for the same reason as test 12: two of these three records carry
@@ -425,7 +425,7 @@ const approved = { review_status: "approved", paid_on: "2026-09-10", category: "
       text: async () => JSON.stringify(String(url).includes("/records/search") ? { records } : {}),
     });
     const env = {
-      TENANTS: { get: async () => ({ brandName: "B", currency: "USD", managerReportToken: "t", ghlPit: "pit", ...tenant }) },
+      TENANTS: { get: async () => ({ plan: "report", brandName: "B", currency: "USD", managerReportToken: "t", ghlPit: "pit", ...tenant }) },
       LEDGER_DB: { prepare: () => ({ bind: () => ({ all: async () => ({ results: [{ currency: "USD", total_minor: 100000, n: 1 }] }) }) }) },
     };
     return (await handleManagerPL(
@@ -483,7 +483,7 @@ const approved = { review_status: "approved", paid_on: "2026-09-10", category: "
     text: async () => JSON.stringify(String(url).includes("/records/search") ? { records: july } : {}),
   });
   const env = {
-    TENANTS: { get: async () => ({ brandName: "B", currency: "USD", managerReportToken: "t", ghlPit: "pit" }) },
+    TENANTS: { get: async () => ({ plan: "report", brandName: "B", currency: "USD", managerReportToken: "t", ghlPit: "pit" }) },
     LEDGER_DB: { prepare: () => ({ bind: () => ({ all: async () => ({ results: [{ currency: "USD", total_minor: 50000, n: 1 }] }) }) }) },
   };
   const get = async (qs) => {
@@ -514,7 +514,7 @@ const approved = { review_status: "approved", paid_on: "2026-09-10", category: "
 
   const es = await (await handleManagerPL(
     new Request("https://w.dev/reports/manager-pl?locationId=l&token=t&period=all"),
-    { ...env, TENANTS: { get: async () => ({ brandName: "B", currency: "USD", managerReportToken: "t", ghlPit: "pit", statementLocale: "es" }) } })).text();
+    { ...env, TENANTS: { get: async () => ({ plan: "report", brandName: "B", currency: "USD", managerReportToken: "t", ghlPit: "pit", statementLocale: "es" }) } })).text();
   assert.ok(/Todo el período/.test(es), "in Spanish too");
   assert.ok(!/All time/.test(es));
 
@@ -628,7 +628,7 @@ const approved = { review_status: "approved", paid_on: "2026-09-10", category: "
       text: async () => JSON.stringify(String(url).includes("/records/search") ? { records } : {}),
     });
     const env = {
-      TENANTS: { get: async () => ({ brandName: "B", currency: "USD", managerReportToken: "t", ghlPit: "pit", ...tenant }) },
+      TENANTS: { get: async () => ({ plan: "report", brandName: "B", currency: "USD", managerReportToken: "t", ghlPit: "pit", ...tenant }) },
       LEDGER_DB: { prepare: () => ({ bind: () => ({ all: async () => ({ results: [{ currency: "USD", total_minor: 100000, n: 1 }] }) }) }) },
     };
     return (await handleManagerPL(

@@ -238,7 +238,7 @@ const WINDOW = { from: "2026-09-01T00:00:00.000Z", to: "2026-10-01T00:00:00.000Z
     }),
   };
   const envFor = (tenant) => ({
-    TENANTS: { get: async () => ({ brandName: "Casa Bonita", currency: "USD", managerReportToken: "t", ghlPit: "pit", ...tenant }) },
+    TENANTS: { get: async () => ({ plan: "report", brandName: "Casa Bonita", currency: "USD", managerReportToken: "t", ghlPit: "pit", ...tenant }) },
     LEDGER_DB,
   });
   const render = async (tenant) => (await handleManagerPL(
@@ -330,7 +330,7 @@ const WINDOW = { from: "2026-09-01T00:00:00.000Z", to: "2026-10-01T00:00:00.000Z
     };
   };
   const env = {
-    TENANTS: { get: async (k, o) => ({ brandName: "Casa Bonita", currency: "USD", managerReportToken: "t", ghlPit: "pit" }) },
+    TENANTS: { get: async (k, o) => ({ plan: "report", brandName: "Casa Bonita", currency: "USD", managerReportToken: "t", ghlPit: "pit" }) },
     LEDGER_DB: {
       prepare: (sql) => ({
         bind: () => ({
@@ -363,7 +363,7 @@ const WINDOW = { from: "2026-09-01T00:00:00.000Z", to: "2026-10-01T00:00:00.000Z
 
   const es = await (await handleManagerPL(
     new Request("https://w.dev/reports/manager-pl?locationId=l&token=t&from=2026-09-01&to=2026-09-30"),
-    { ...env, TENANTS: { get: async () => ({ brandName: "Casa Bonita", currency: "USD", managerReportToken: "t", ghlPit: "pit", statementLocale: "es" }) } })).text();
+    { ...env, TENANTS: { get: async () => ({ plan: "report", brandName: "Casa Bonita", currency: "USD", managerReportToken: "t", ghlPit: "pit", statementLocale: "es" }) } })).text();
   // \s+ because the source string wraps across lines, as the English one does.
   assert.match(es, /no\s+se puede calcular/, "the explanation translates");
   assert.match(es, /Neto \(como máximo\)/, "and so does the bound on the net");
@@ -396,7 +396,7 @@ const WINDOW = { from: "2026-09-01T00:00:00.000Z", to: "2026-10-01T00:00:00.000Z
   const page = await (await handleManagerPL(
     new Request("https://w.dev/reports/manager-pl?locationId=l&token=t&from=2026-09-01&to=2026-09-30"),
     {
-      TENANTS: { get: async () => ({ brandName: "B", currency: "USD", managerReportToken: "t", ghlPit: "pit" }) },
+      TENANTS: { get: async () => ({ plan: "report", brandName: "B", currency: "USD", managerReportToken: "t", ghlPit: "pit" }) },
       LEDGER_DB: { prepare: (sql) => ({ bind: () => ({ all: async () => ({
         results: sql.includes("cleaning_fee") ? [{ total_minor: 30000 }] : [{ currency: "USD", total_minor: 100000, n: 4 }],
       }) }) }) },
@@ -426,7 +426,7 @@ const WINDOW = { from: "2026-09-01T00:00:00.000Z", to: "2026-10-01T00:00:00.000Z
   const complete = await (await handleManagerPL(
     new Request("https://w.dev/reports/manager-pl?locationId=l&token=t&from=2026-09-01&to=2026-09-30"),
     {
-      TENANTS: { get: async () => ({ brandName: "B", currency: "USD", managerReportToken: "t", ghlPit: "pit" }) },
+      TENANTS: { get: async () => ({ plan: "report", brandName: "B", currency: "USD", managerReportToken: "t", ghlPit: "pit" }) },
       LEDGER_DB: { prepare: (sql) => ({ bind: () => ({ all: async () => ({
         results: sql.includes("cleaning_fee") ? [{ total_minor: 30000 }] : [{ currency: "USD", total_minor: 100000, n: 4 }],
       }) }) }) },
