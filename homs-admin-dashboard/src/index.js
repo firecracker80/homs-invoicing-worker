@@ -36,6 +36,7 @@ import { parsePortfolio, loadExistingPropertyNames, importProperties } from "./p
 import { listContactEmails, findWorkbookReply, downloadWorkbook, crossCheck, saveIntake, loadIntake, mergeIntake, fetchLatestSubmission } from "./onboarding-intake.js";
 import { getContact } from "./ghl.js";
 import { planConfiguration, applyConfiguration } from "./configure-account.js";
+import { handleResolveLocation } from "./resolve-location.js";
 import { handleServiceEstimate, handleServiceInvoice, handleServiceSync, handleServiceAccepted, handleServiceDeclined, handleServicePaid, readClientCurrencySettings } from "./services.js";
 
 // Yari's own default accent color -- used whenever a tenant's KV entry has no
@@ -1219,6 +1220,14 @@ export default {
 
     if (url.pathname === "/api/schema/repair" && request.method === "POST") {
       return handleSchemaRepair(request, env);
+    }
+
+    // Called by HOMS "Payment Link Completed" the moment a plan goes to trial,
+    // to find the sub-account SaaS just created and write its id onto the contact. Gated by
+    // RESOLVE_KEY inside the handler, and above the dashboard gate because a
+    // workflow webhook carries no cookie.
+    if (url.pathname === "/api/onboarding/resolve-location" && request.method === "POST") {
+      return handleResolveLocation(request, env);
     }
 
     if (url.pathname === "/api/onboarding/configure/plan" && request.method === "POST") {

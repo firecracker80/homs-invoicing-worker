@@ -19,6 +19,17 @@ compatibility_date = "2025-01-01"
 [vars]
 INVOICING_WORKER_URL = "https://homs-invoicing-worker-0e0e.yari-058.workers.dev"
 
+# The agency these sub-accounts live under. /api/onboarding/resolve-location
+# asks GHL at AGENCY level which sub-account carries a buyer's email, and that
+# query is company-scoped. Not a secret -- it is in the address bar of every
+# agency page. The token that goes with it, GHL_AGENCY, is.
+GHL_COMPANY_ID = "MXuA9pSaqSj66HZF3W1k"
+
+# HOMS's "Client Location ID" contact field. /api/onboarding/resolve-location
+# writes the sub-account id here, and that field changing is what starts
+# "New Client Ready for Provisioning". Not a secret.
+CLIENT_LOCATION_ID_FIELD = "BlFCJmKst7F2fRCDTf2B"
+
 # HOMS's "Onboarding Survey" -- the one survey step one of onboarding reads.
 # /api/onboarding/quiz falls back to this when the caller sends no surveyId,
 # which is the normal case: a GHL workflow has no merge tag for the id of the

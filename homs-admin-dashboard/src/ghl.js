@@ -506,3 +506,29 @@ export async function fetchLocation(pit, locationId) {
   const res = await ghlRequest(pit, "GET", `/locations/${locationId}`);
   return res.location || res;
 }
+
+// --- Agency-level ------------------------------------------------------------
+//
+// Find sub-accounts by the email GHL stamped on them. SaaS creates the HOMS
+// contact and the client's sub-account from the same checkout, so both carry
+// the buyer's address -- that is the join between the two.
+//
+// Email is NOT a unique key. Searching Yari's own address returns four accounts
+// going back to 2024. Anything built on "the account with this email", with no
+// tiebreak, picks one of them and writes it onto a client's contact. Narrowing
+// is the caller's job; this only asks the question.
+//
+// Needs the AGENCY token (GHL_AGENCY). A location-scoped PIT returns 403 here.
+export async function searchLocationsByEmail(agencyPit, companyId, email) {
+  const q = new URLSearchParams({ companyId, email, limit: "50" });
+  const json = await ghlRequest(agencyPit, "GET", `/locations/search?${q}`);
+  return Array.isArray(json.locations) ? json.locations : [];
+}
+
+// Write one custom field onto a contact, leaving every other field alone.
+// `fieldValue` rather than the deprecated `field_value`.
+export async function setContactCustomField(pit, contactId, fieldId, value) {
+  return ghlRequest(pit, "PUT", `/contacts/${contactId}`, {
+    customFields: [{ id: fieldId, fieldValue: value }],
+  });
+}

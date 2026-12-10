@@ -237,3 +237,28 @@ export async function requireServices(request, env) {
   if (!(await secureEquals(supplied, env.SERVICES_WEBHOOK_KEY))) return unauthorized("Invalid credentials");
   return null;
 }
+
+// Location resolution: bearer only, RESOLVE_KEY only.
+//
+// Deliberately NOT PROVISION_KEY. This route is called by a GHL workflow, so the
+// credential has to live inside that sub-account -- visible to anyone with access
+// to it, and to anything that reads custom values. PROVISION_KEY reconfigures
+// client accounts and mints their secrets; it is documented above as machine-only
+// and never typed into a browser, and a GHL custom value is the opposite of that.
+//
+// Its own key instead, so a leak exposes exactly one read: which sub-account
+// carries a given email. No writes, no other route.
+//
+//   wrangler secret put RESOLVE_KEY
+export async function requireResolve(request, env) {
+  if (!env.RESOLVE_KEY) {
+    return Response.json(
+      { error: "Server misconfigured: RESOLVE_KEY secret is not set" },
+      { status: 500 }
+    );
+  }
+  const supplied = bearerFrom(request);
+  if (!supplied) return unauthorized("Bearer token required");
+  if (!(await secureEquals(supplied, env.RESOLVE_KEY))) return unauthorized("Invalid credentials");
+  return null;
+}
