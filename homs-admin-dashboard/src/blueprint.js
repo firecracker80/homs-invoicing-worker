@@ -23,6 +23,28 @@
 //               snapshot loads, are unreadable through any API (verified: the
 //               workflows endpoint returns no trigger data), and severing them
 //               silently breaks payments in a live account.
+//   localized_form
+//             - a GHL *form* URL that must point at the form matching the
+//               client's language. Unlike the webhook URLs above, forms ARE
+//               readable: GET /forms/ lists id and name per account (13 in
+//               DEMO-HOMS, 2026-12-10). Two of these keys sat under `manual` on
+//               the strength of the webhook reasoning, and the claim was simply
+//               untrue for forms -- which is how DEMO-HOMS came to point
+//               wghl_inspeccion_url at the ENGLISH form while
+//               wghl_solicitud_del_huesped_url pointed at the Spanish one. The
+//               template is what every client inherits, so that crossed pair
+//               propagates.
+//
+//               `get-forms` returns no url, and the host cannot be derived (each
+//               account may have its own link domain, and the template account's
+//               `domain` is ""). So this policy NEVER builds a URL: it rewrites
+//               the form id inside the URL the account already holds, leaving the
+//               host untouched. No stored URL means no write -- reported, not
+//               guessed.
+//
+//               It can only ever swap between the two named forms. If the id
+//               currently stored is neither, it blocks and asks, because the
+//               client may have pointed it somewhere deliberate.
 
 export const BLUEPRINT = [
   // --- Group A: client identity, from the onboarding quiz ---
@@ -108,11 +130,27 @@ export const BLUEPRINT = [
   // never heard about a cleaning submission. An email that does not arrive
   // raises nothing. The workflow action points at this merge tag instead.
   { slug: "wmanager_notification_email", name: "WManager Notification Email", policy: "input", label: "Manager notification email" },
-  // Per-account GHL form URLs, minted when the snapshot loads. Same reasoning as
-  // Group D: not readable or mintable through any API, and severing one breaks a
-  // live flow silently.
-  { slug: "wghl_solicitud_del_huesped_url", name: "WGHL Solicitud del Huesped URL", policy: "manual", label: "Guest request form" },
-  { slug: "wghl_inspeccion_url", name: "WGHL Inspeccion URL", policy: "manual", label: "Inspection form" },
+  // Per-account GHL form URLs. NOT the same as Group D despite the similar
+  // shape: forms are readable through /forms/, so the right form can be resolved
+  // per account and per language. See the localized_form policy note above.
+  //
+  // The names are matched accent- and case-insensitively, with whitespace
+  // collapsed -- the Spanish guest-request form is literally named
+  // "Solicitud del Huesped " with a trailing space, and an exact match misses it.
+  {
+    slug: "wghl_solicitud_del_huesped_url",
+    name: "WGHL Solicitud del Huesped URL",
+    policy: "localized_form",
+    label: "Guest request form",
+    formNames: { en: "Guest Request", es: "Solicitud del Huésped" },
+  },
+  {
+    slug: "wghl_inspeccion_url",
+    name: "WGHL Inspeccion URL",
+    policy: "localized_form",
+    label: "Inspection form",
+    formNames: { en: "Inspection", es: "Inspección" },
+  },
 ];
 
 // GHL returns fieldKey as "{{ custom_values.wbrand_name }}". Match on the slug

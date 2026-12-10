@@ -262,3 +262,43 @@ export async function requireResolve(request, env) {
   if (!(await secureEquals(supplied, env.RESOLVE_KEY))) return unauthorized("Invalid credentials");
   return null;
 }
+
+// Onboarding: bearer only, ONBOARD_KEY only.
+//
+// Same reasoning as requireResolve. These routes are called by the GHL workflow
+// "New Client Ready for Provisioning", so the credential has to live inside HOMS
+// as a custom value -- readable by anyone with access to that account. It was a
+// literal pasted into the workflow definition twice, which is worse again: a
+// definition read, an export or a snapshot carries it.
+//
+// What this key can do, and nothing else:
+//   /api/onboarding/quiz          reads a survey submission, parks it in KV
+//   /api/onboarding/configure/plan  a DRY RUN -- writes nothing, anywhere
+//
+// /api/onboarding/configure/apply is the one that writes, and it keeps
+// PROVISION_KEY. The two share a handler, so the gate there branches on `apply`
+// rather than on the path.
+//
+//   wrangler secret put ONBOARD_KEY
+export async function requireOnboard(request, env) {
+  // PROVISION_KEY is accepted here too, and that is deliberate. The property
+  // worth protecting runs the other way: ONBOARD_KEY must NOT open
+  // configure/apply or /api/provision, so a literal sitting in a GHL workflow
+  // cannot reconfigure a client account. Refusing the STRONGER key on a weaker
+  // route buys nothing and breaks every existing caller -- which is exactly
+  // what test-configure-account and test-quiz-first caught when this gate
+  // first landed.
+  const accepted = [env.ONBOARD_KEY, env.PROVISION_KEY].filter(Boolean);
+  if (accepted.length === 0) {
+    return Response.json(
+      { error: "Server misconfigured: ONBOARD_KEY secret is not set" },
+      { status: 500 }
+    );
+  }
+  const supplied = bearerFrom(request);
+  if (!supplied) return unauthorized("Bearer token required");
+  for (const key of accepted) {
+    if (await secureEquals(supplied, key)) return null;
+  }
+  return unauthorized("Invalid credentials");
+}

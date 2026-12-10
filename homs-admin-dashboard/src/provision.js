@@ -9,14 +9,57 @@
 //   1. A `manual` key is NEVER written. Enforced twice - once in the planner,
 //      once as a hard throw in the writer. Those keys hold live webhook URLs.
 //   2. Nothing is ever deleted. Values outside the blueprint are left untouched.
+//      This holds for the forms a localized_form key supersedes too. Swapping
+//      wghl_inspeccion_url from the English form to the Spanish one leaves the
+//      English form sitting in the account; the step reports it as
+//      supersededFormId and stops there. Deleting it is a separate, explicit
+//      act: a reconciler that deletes is a reconciler nobody can safely re-run,
+//      and re-running it freely is the whole point of this file.
 //   3. A generated secret is minted only into a blank slot, never over an
 //      existing one - otherwise every run would rotate the client's secrets.
 //   4. Missing input means "leave alone", never "blank it".
 
 import { BLUEPRINT, slugFromFieldKey, generateSecret, generatePin, derivedValue } from "./blueprint.js";
-import { fetchCustomValues, createCustomValue, updateCustomValue } from "./ghl.js";
+import { fetchCustomValues, createCustomValue, updateCustomValue, fetchForms, getLocation } from "./ghl.js";
 
 const isBlank = (v) => v === undefined || v === null || String(v).trim() === "";
+
+// Form names are matched on this, not on the raw string. The Spanish
+// guest-request form is named "Solicitud del Huesped " with a trailing space,
+// and the inspection pair differs only by an accent, so an exact compare misses
+// both. Accents stripped, case folded, whitespace collapsed.
+const normalizeName = (s) =>
+  String(s ?? "")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .toLowerCase();
+
+// "es-ES", "es_DO", "Spanish", "es" -> "es". Anything else that starts with en
+// -> "en". Unrecognised returns null, which the planner reports rather than
+// defaulting -- guessing a language here points a live form at the wrong one.
+export function languageFromLocale(raw) {
+  const v = normalizeName(raw).replace(/_/g, "-");
+  if (!v) return null;
+  if (v.startsWith("es") || v.startsWith("spanish") || v.startsWith("espanol")) return "es";
+  if (v.startsWith("en") || v.startsWith("english")) return "en";
+  return null;
+}
+
+// A GHL form URL ends in the form id: https://<host>/widget/form/<formId>.
+// Swap only the id, keep everything to its left. Returns null if the stored
+// value is not that shape, so an unexpected URL is never half-rewritten.
+export function swapFormId(url, newFormId) {
+  const m = String(url ?? "").match(/^(.*\/)([A-Za-z0-9]+)(\/?)$/);
+  if (!m) return null;
+  return `${m[1]}${newFormId}${m[3]}`;
+}
+
+export function formIdFromUrl(url) {
+  const m = String(url ?? "").match(/^.*\/([A-Za-z0-9]+)\/?$/);
+  return m ? m[1] : null;
+}
 
 // Thrown before any write is planned, so a misaddressed run does nothing at all.
 export class WrongAccountError extends Error {
@@ -32,7 +75,7 @@ export class WrongAccountError extends Error {
 
 // Builds the full plan without touching GHL for writes. Exported so a caller can
 // preview (dryRun) with the exact code path a real run uses - no parallel logic.
-export function planReconcile(existing, { locationId, input = {}, overwrite = false, expectBrand = null }) {
+export function planReconcile(existing, { locationId, input = {}, overwrite = false, expectBrand = null, forms = null, locale = null }) {
   const bySlug = new Map();
   for (const cv of existing) {
     const slug = slugFromFieldKey(cv.fieldKey);
@@ -84,6 +127,11 @@ export function planReconcile(existing, { locationId, input = {}, overwrite = fa
             : "already set - left untouched",
         needsAttention: !current || isBlank(currentValue),
       });
+      continue;
+    }
+
+    if (entry.policy === "localized_form") {
+      plan.push({ ...base, ...planLocalizedForm(entry, currentValue, { forms, input, locale }) });
       continue;
     }
 
@@ -147,11 +195,133 @@ export function planReconcile(existing, { locationId, input = {}, overwrite = fa
   return { plan, extras };
 }
 
+// Resolve one form URL to the client's own language.
+//
+// Every outcome that is not a clean swap returns needsAttention rather than a
+// silent skip. A form URL that points at the wrong language does not fail
+// loudly -- the client simply gets an inspection form they cannot read -- so the
+// only safe default is to surface it.
+function planLocalizedForm(entry, currentValue, { forms, input, locale }) {
+  if (!Array.isArray(forms)) {
+    return { action: "skipped-no-forms", reason: "forms were not read for this run - cannot resolve" };
+  }
+
+  const language = languageFromLocale(input.wlocale) || languageFromLocale(locale);
+  if (!language) {
+    return {
+      action: "blocked-no-language",
+      reason: "neither WLocale nor the account locale says which language this client uses",
+      needsAttention: true,
+    };
+  }
+
+  const wantName = entry.formNames?.[language];
+  const otherLang = language === "es" ? "en" : "es";
+  const otherName = entry.formNames?.[otherLang];
+  if (!wantName) {
+    return { action: "blocked-no-form-name", reason: `blueprint has no ${language} form name`, needsAttention: true };
+  }
+
+  const match = (name) => forms.filter((f) => normalizeName(f.name) === normalizeName(name));
+  const wanted = match(wantName);
+  if (wanted.length === 0) {
+    return {
+      action: "blocked-form-missing",
+      reason: `no form named "${wantName}" in this account - it did not arrive in the snapshot`,
+      needsAttention: true,
+    };
+  }
+  if (wanted.length > 1) {
+    // Two forms with the same name: picking either could point a live flow at a
+    // half-built duplicate. A human decides which one survives.
+    return {
+      action: "blocked-ambiguous-form",
+      reason: `${wanted.length} forms named "${wantName}" - cannot tell which is live`,
+      needsAttention: true,
+    };
+  }
+
+  const target = wanted[0];
+
+  if (isBlank(currentValue)) {
+    // No stored URL means no host, and the host is not derivable: each account
+    // may have its own link domain and the template's is empty. Reported so it
+    // can be pasted once by hand, after which this policy maintains it.
+    return {
+      action: "blocked-no-stored-url",
+      reason: "key is empty, so there is no host to build on - needs one manual paste first",
+      needsAttention: true,
+      formId: target.id,
+      formName: target.name,
+    };
+  }
+
+  const currentId = formIdFromUrl(currentValue);
+  if (!currentId) {
+    return {
+      action: "blocked-unrecognised-url",
+      reason: "stored value is not a .../widget/form/<id> URL - left alone",
+      needsAttention: true,
+    };
+  }
+
+  if (currentId === target.id) {
+    return { action: "unchanged", reason: `already points at the ${language} form "${target.name}"` };
+  }
+
+  // The guard that keeps this from overwriting a deliberate choice. A swap is
+  // only allowed when the id currently stored is the OTHER language's form in
+  // this same account. Any third form means the client pointed it somewhere on
+  // purpose, and this policy has no business touching it.
+  const otherForms = otherName ? match(otherName) : [];
+  if (!otherForms.some((f) => f.id === currentId)) {
+    return {
+      action: "blocked-unknown-current-form",
+      reason:
+        `stored id is neither the ${language} nor the ${otherLang} form of this pair - ` +
+        "someone pointed this somewhere deliberately",
+      needsAttention: true,
+    };
+  }
+
+  const desired = swapFormId(currentValue, target.id);
+  if (!desired) {
+    return { action: "blocked-unrecognised-url", reason: "could not rewrite the stored URL", needsAttention: true };
+  }
+
+  return {
+    action: "update",
+    desired,
+    from: currentValue,
+    reason: `was the ${otherLang} form, this client is ${language}`,
+    formId: target.id,
+    formName: target.name,
+    // The now-unused form of the pair. Reported ONLY -- see the deletion note in
+    // provision() below. Nothing here deletes it.
+    supersededFormId: currentId,
+    supersededFormName: otherForms.find((f) => f.id === currentId)?.name ?? null,
+  };
+}
+
 export async function provision(pit, locationId, { input = {}, dryRun = false, overwrite = false, expectBrand = null } = {}) {
   if (!locationId) throw new Error("provision: locationId is required");
 
   const existing = await fetchCustomValues(pit, locationId);
-  const { plan, extras } = planReconcile(existing, { locationId, input, overwrite, expectBrand });
+
+  // Read forms and the account locale only when a localized_form key is in play,
+  // so accounts without them pay nothing and a PIT missing forms.readonly still
+  // reconciles everything else. A failure here degrades to "cannot resolve",
+  // which the planner reports as needing attention -- it never guesses.
+  let forms = null;
+  let locale = null;
+  if (BLUEPRINT.some((e) => e.policy === "localized_form")) {
+    forms = await fetchForms(pit, locationId).catch(() => null);
+    locale = await getLocation(pit, locationId)
+      .then((l) => l?.locale ?? l?.settings?.locale ?? null)
+      .catch(() => null);
+  }
+
+  const { plan, extras } = planReconcile(existing, { locationId, input, overwrite, expectBrand, forms, locale });
 
   const results = [];
   let writes = 0;

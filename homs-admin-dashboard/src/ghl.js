@@ -532,3 +532,26 @@ export async function setContactCustomField(pit, contactId, fieldId, value) {
     customFields: [{ id: fieldId, fieldValue: value }],
   });
 }
+
+// List a location's forms. `get-forms` returns id/locationId/name only -- there
+// is NO url field, which is why the localized_form policy rewrites the form id
+// inside the URL the account already holds rather than building one. Each
+// account may have its own link domain, and the template account's `domain` is
+// empty, so there is no host to derive.
+//
+// Pages at 50 (the documented maximum); 13 forms in DEMO-HOMS today, so one page
+// is plenty, but a client who builds their own would silently truncate at 10.
+export async function fetchForms(pit, locationId, { pageLimit = 50, cap = 500 } = {}) {
+  const out = [];
+  for (let skip = 0; out.length < cap; skip += pageLimit) {
+    const res = await ghlRequest(
+      pit,
+      "GET",
+      `/forms/?locationId=${encodeURIComponent(locationId)}&limit=${pageLimit}&skip=${skip}`,
+    );
+    const batch = res?.forms || [];
+    out.push(...batch);
+    if (batch.length < pageLimit) break;
+  }
+  return out;
+}

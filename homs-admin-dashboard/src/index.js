@@ -23,7 +23,7 @@ import {
   handleHostPostRequest, handleHostListRequests, handleHostClaimRequest,
   handleHostReleaseRequest, handleHostFulfilledRequest,
 } from "./host-board.js";
-import { requireAdmin, requireProvision, requireServices, handleLogin, handleLogout } from "./auth.js";
+import { requireAdmin, requireProvision, requireOnboard, requireServices, handleLogin, handleLogout } from "./auth.js";
 import { invoicingFetch } from "./invoicing.js";
 import { provision } from "./provision.js";
 import { handleVendorData } from "./vendor.js";
@@ -879,7 +879,7 @@ async function handleOnboardingIntake(request, env) {
 // the exact failure mode that has cost days here: a merge tag that silently
 // resolves to nothing looks identical to a field the client left blank.
 async function handleOnboardingQuiz(request, env) {
-  const denied = await requireProvision(request, env);
+  const denied = await requireOnboard(request, env);
   if (denied) return denied;
 
   let body;
@@ -969,11 +969,13 @@ async function handleOnboardingGet(request, env, contactId) {
 // Configures a CLIENT sub-account from its reviewed intake. Two calls, always:
 // plan writes nothing, apply writes only what a plan would have contained.
 //
-// Gated by PROVISION_KEY, not the dashboard cookie, for the same reason
-// /api/provision is: this rewrites a client account's configuration, and a
-// browser session must not be able to drive it.
+// Not the dashboard cookie: a browser session must not be able to drive this.
+// apply rewrites a client account's configuration and keeps PROVISION_KEY. plan
+// writes nothing, is called by a GHL workflow, and takes the narrow ONBOARD_KEY
+// so no literal powerful enough to reconfigure an account sits in a workflow.
 async function handleConfigure(request, env, { apply }) {
-  const denied = await requireProvision(request, env);
+  // plan is a dry run and takes the narrow key; apply writes and keeps PROVISION_KEY.
+  const denied = apply ? await requireProvision(request, env) : await requireOnboard(request, env);
   if (denied) return denied;
 
   let body;
