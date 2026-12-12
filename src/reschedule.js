@@ -384,6 +384,28 @@ export async function handleReschedule(request, env) {
       // Captured here rather than reusing oldStay0, which the PayPal branch
       // below declares after this point.
       const oldStayU = { ...snapshot.stay };
+
+      // MOVE THE DATES BEFORE REPRICING -- same order as the settled path.
+      //
+      // GHL regenerates a calendar-sourced invoice from the booking's own
+      // products on any date change: the listing and the deposit, nothing
+      // else. Repricing first means that regeneration lands AFTER the rebuild
+      // and silently strips the cleaning fee, every add-on and the processing
+      // fee back off. That is the 2026-11-02 failure ghl-invoice.js documents;
+      // the 2026-11-03 fix reordered the settled path and missed this one.
+      //
+      // It stayed hidden because the two halves masked each other: on a PAID
+      // booking the calendar PUT is rejected ("Updated Amount cannot be less
+      // than amount paid"), so GHL never regenerates and the reprice survives.
+      // Unpaid is the only path where the move succeeds -- and so the only one
+      // where the ordering could bite. Measured on DEMO-HOMS 2026-12-12:
+      // booking npBVpowNIPWJeUass9XW repriced to a correct 1499.90 and was
+      // then overwritten to 1050.00, short 449.90.
+      //
+      // updateGhlBookingDates reads only ghlBookingId/locationId off the
+      // snapshot, so running it before the stay is updated is safe.
+      const calendarU = await updateGhlBookingDates(env, tenant, snapshot, newCheckIn, newCheckOut);
+
       let repriced;
       try {
         repriced = await updateInvoiceForReschedule({
@@ -435,8 +457,6 @@ export async function handleReschedule(request, env) {
         const parentU = await env.BOOKINGS.get(snapshot.parentBookingId, { type: "json" });
         if (parentU && parentU.childBookingIds) await refreshParentFromChildren(env, parentU);
       }
-
-      const calendarU = await updateGhlBookingDates(env, tenant, snapshot, newCheckIn, newCheckOut);
 
       await notifyAndRecord(env, snapshot, tenant.ghlRescheduleUrl, rescheduleNotifyPayload({
         bookingId: snapshot.bookingId,
