@@ -5,25 +5,15 @@
 // tenant's own cancellationPolicy says -- nothing if it has none.
 //
 // Luminara's graduated model (deposit sized up to a full stay's rent, rent
-// retained on cancellation by notice period) is kept, but only for a tenant
-// that explicitly carries depositPolicy: "tiered_legacy". It is the exception
-// a client asks for, never the default for new ones.
+// retained on cancellation by notice period) was removed 2026-12-12 along with
+// the tenant itself. Nothing carries depositPolicy: "tiered_legacy" any more,
+// and the Worker no longer sizes a deposit at all.
 //
 // Native cancellationPolicy (tenant KV), all fractions of rent:
 //   { tiers: [{ underHours: 24, chargePct: 0.5 }, { underHours: 120, chargePct: 0.2 }],
 //     checkedInChargePct: 1 }
 // A cancellation `underHours` before check-in is charged at the first tier it
 // falls under; outside every tier it is a full rent refund.
-
-export const LEGACY_POLICY = "tiered_legacy";
-
-export function isLegacyPolicy(tenant) {
-  return tenant?.depositPolicy === LEGACY_POLICY;
-}
-
-export function depositConfigFor(tenant) {
-  return isLegacyPolicy(tenant) ? (tenant.deposit || { rule: "tiered" }) : { rule: "disabled" };
-}
 
 function pct(v) {
   const n = Number(v);

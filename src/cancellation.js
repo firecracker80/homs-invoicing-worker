@@ -3,30 +3,25 @@
 //   POST /cancel          { bookingId, override?, reason? }   header: X-Admin-Secret
 //   POST /deposit/refund  { bookingId, claimAmount?, reason? } header: X-Admin-Secret
 //
-// Rent retained on cancellation depends on the tenant (policy.js, 2026-09-16):
-//   default            → the tenant's own cancellationPolicy; none = full refund
-//   "tiered_legacy"    → Luminara's ladder below, unchanged
+// Rent retained on cancellation is the tenant's own cancellationPolicy; an
+// account with none gives a full refund.
 //
-// Legacy policy (confirmed 2026-07-18, already-checked-in tier added 2026-08-07):
-//   Charge basis: RENT ONLY. Tiers by time before check-in (3PM local, configurable):
-//     already checked in → 100% (common practice: those nights can't be resold)
-//     < 24 hrs           → 50%
-//     24 hrs – 5 days    → 30%
-//     > 5 days           → 20%
-//   Deposit: always 100% refunded on cancellation. Cleaning: 100% refunded.
-//   Processing fee: non-refundable. Cancellation charge splits per profile (85/15).
-//   override: "full_refund" → documented exceptions (refund rent+cleaning+deposit; fee still retained).
-//   The same tier ladder (cancellationTier, below) is reused by reschedule.js:
-//   shortening a paid stay is treated as a partial cancellation of the dropped
-//   nights, charged at the same rate a full cancellation would be at that
-//   notice period.
+// The "tiered_legacy" ladder (Luminara's: 100/50/30/20% by notice period) was
+// removed 2026-12-12 with Luminara itself. It was reachable only for a tenant
+// carrying depositPolicy: "tiered_legacy", and no tenant does -- the record was
+// deleted from the TENANTS KV the same day. Deposits are now collected natively
+// on the GHL calendar, so the Worker sizes none.
+//
+// cancellationTier below is still reused by reschedule.js: shortening a paid
+// stay is treated as a partial cancellation of the dropped nights, charged at
+// the rate a full cancellation would be at that notice period.
 
 import { isMultiListingParent } from "./multi-listing.js";
 import { voidInvoice } from "./ghl-invoice.js";
 import { earnedAddOns } from "./ledger.js";
 import { writeAndSyncRows, recordGhlSync } from "./ledger.js";
 import { updateObjectRecord } from "./ghl.js";
-import { isLegacyPolicy, nativeCancellationPolicy, bandFor } from "./policy.js";
+import { nativeCancellationPolicy, bandFor } from "./policy.js";
 
 const round2 = n => Math.round(n * 100) / 100;
 const json = (data, status = 200) =>
@@ -337,56 +332,42 @@ export function cancellationTier(checkInDateStr, nowMs, tenant, override, stay) 
   }
 
   // Default tenants: their own policy, guest-friendly unless they set tiers.
-  if (!isLegacyPolicy(tenant)) {
-    const policy = nativeCancellationPolicy(tenant);
-    // Priced by stay length first, when the account states bands for it. A
-    // band with no usable rule (no penalty, no tiers, no notice) falls through
-    // to the short-stay tiers rather than pricing at zero.
-    const band = bandFor(policy, bandNightsOf(stay));
-    if (band && (band.penalty || band.tiers.length || band.noticeNights != null)) {
-      return bandTier(band, policy, stay, nowMs, hoursUntil, anchor);
-    }
-
-    // A CUSTOM POLICY HAS NO COMPUTABLE RATE, and must not fall through to the
-    // ladder below. Measured 2026-12-08: it did, and an empty ladder returns
-    // full_refund at any notice -- mid-stay too, where the owner had written
-    // "no refunds once the stay begins". The guest was then told no terms
-    // were recorded.
-    //
-    // chargePct is NULL, not 0. Zero is a priced answer meaning "charge
-    // nothing", and that is the bug. Null means the Worker has no number, and
-    // calcCancellation refuses to settle on it rather than multiplying by it
-    // -- null * rent is 0, so a null that reached the arithmetic would
-    // reproduce the exact defect one layer down.
-    //
-    // Per HOMS Doesn't Set Policy: the Worker stores and shows the owner's
-    // terms and never authors them. The manager reads them and sends the
-    // figure back as an override ("35%"), which is handled above.
-    if (policy.kind === "custom") {
-      return {
-        tier: "custom_policy", chargePct: null, hoursUntil: round2(hoursUntil),
-        needsManagerDecision: true, policyText: policy.customText ?? null,
-      };
-    }
-    if (withinGrace(policy, stay, nowMs, anchor)) return { tier: "grace_period", chargePct: 0, hoursUntil: round2(hoursUntil) };
-    if (hoursUntil < 0) return { tier: "already_checked_in", chargePct: policy.checkedInChargePct, hoursUntil: round2(hoursUntil) };
-    const hit = policy.tiers.find(t => hoursUntil < t.underHours);
-    return hit
-      ? { tier: `under_${hit.underHours}h`, chargePct: pctForTier(hit, stay, hoursUntil), hoursUntil: round2(hoursUntil) }
-      : { tier: "full_refund", chargePct: 0, hoursUntil: round2(hoursUntil) };
+  const policy = nativeCancellationPolicy(tenant);
+  // Priced by stay length first, when the account states bands for it. A
+  // band with no usable rule (no penalty, no tiers, no notice) falls through
+  // to the short-stay tiers rather than pricing at zero.
+  const band = bandFor(policy, bandNightsOf(stay));
+  if (band && (band.penalty || band.tiers.length || band.noticeNights != null)) {
+    return bandTier(band, policy, stay, nowMs, hoursUntil, anchor);
   }
 
-  // "tiered_legacy" (Luminara) -- unchanged.
-  let chargePct, tier;
-  // hoursUntil < 0 means the check-in moment has already passed -- the guest
-  // is mid-stay (or a no-show past arrival). Common practice: those nights
-  // aren't resellable on that notice, so nothing is refunded on them.
-  if (hoursUntil < 0)        { chargePct = 1.00; tier = "already_checked_in"; }
-  else if (hoursUntil < 24)  { chargePct = 0.50; tier = "under_24h"; }
-  else if (hoursUntil < 120) { chargePct = 0.30; tier = "24h_to_5d"; }
-  else                       { chargePct = 0.20; tier = "over_5d"; }
-
-  return { tier, chargePct, hoursUntil: round2(hoursUntil) };
+  // A CUSTOM POLICY HAS NO COMPUTABLE RATE, and must not fall through to the
+  // ladder below. Measured 2026-12-08: it did, and an empty ladder returns
+  // full_refund at any notice -- mid-stay too, where the owner had written
+  // "no refunds once the stay begins". The guest was then told no terms
+  // were recorded.
+  //
+  // chargePct is NULL, not 0. Zero is a priced answer meaning "charge
+  // nothing", and that is the bug. Null means the Worker has no number, and
+  // calcCancellation refuses to settle on it rather than multiplying by it
+  // -- null * rent is 0, so a null that reached the arithmetic would
+  // reproduce the exact defect one layer down.
+  //
+  // Per HOMS Doesn't Set Policy: the Worker stores and shows the owner's
+  // terms and never authors them. The manager reads them and sends the
+  // figure back as an override ("35%"), which is handled above.
+  if (policy.kind === "custom") {
+    return {
+      tier: "custom_policy", chargePct: null, hoursUntil: round2(hoursUntil),
+      needsManagerDecision: true, policyText: policy.customText ?? null,
+    };
+  }
+  if (withinGrace(policy, stay, nowMs, anchor)) return { tier: "grace_period", chargePct: 0, hoursUntil: round2(hoursUntil) };
+  if (hoursUntil < 0) return { tier: "already_checked_in", chargePct: policy.checkedInChargePct, hoursUntil: round2(hoursUntil) };
+  const hit = policy.tiers.find(t => hoursUntil < t.underHours);
+  return hit
+    ? { tier: `under_${hit.underHours}h`, chargePct: pctForTier(hit, stay, hoursUntil), hoursUntil: round2(hoursUntil) }
+    : { tier: "full_refund", chargePct: 0, hoursUntil: round2(hoursUntil) };
 }
 
 /**
@@ -526,9 +507,7 @@ export function calcCancellation(snapshot, nowMs, tenant, override) {
   // not silent -- `cleaningRuleDefaulted` says nobody chose, which is exactly
   // what made this defect invisible in the first place.
   const isException = tier === "exception_full_refund";
-  const stated = isLegacyPolicy(booked)
-    ? null
-    : (nativeCancellationPolicy(booked)?.exceptionRefundsCleaning ?? null);
+  const stated = nativeCancellationPolicy(booked)?.exceptionRefundsCleaning ?? null;
   const exceptionRefundsCleaning = isException && checkedIn && stated === true;
 
   const cleaningRefund = !checkedIn || exceptionRefundsCleaning ? cleaning : 0;
@@ -1027,8 +1006,6 @@ export async function handleCancel(request, env, { notify = true, voidInvoice: s
   }
   const note = `Cancelación ${snapshot.bookingId} — reembolso según política`;
 
-    const rentCaptureId = snapshot.captures?.RENT?.captureId;
-  const depCaptureId = snapshot.captures?.DEP?.captureId;
   const refundIds = {};
   // Two different things, kept apart on purpose.
   //

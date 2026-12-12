@@ -8,8 +8,7 @@
 // notify reflects whether it succeeded, so a failed calendar write never
 // rolls back a completed reschedule; it just flags the manual follow-up.
 
-import { calcSecurityDeposit, round2 } from "./deposit-engine.js";
-import { depositConfigFor, processingFeePctFor } from "./policy.js";
+import { processingFeePctFor } from "./policy.js";
 import { writeAndSyncRows, bookingTotalOf, earnedAddOns } from "./ledger.js";
 import { updateObjectRecord } from "./ghl.js";
 import { adminAuthorized, notifyAndRecord, cancellationTier, bandNightsFromSnapshot, customPolicyTextFor, MANUAL_REFUND_REF, MANUAL_SUFFIX } from "./cancellation.js";
@@ -17,6 +16,8 @@ import { paymentConfirmedPayload } from "./payment.js";
 import { updateGhlBookingDates } from "./ghl-calendar.js";
 import { updateInvoiceForReschedule, workerBillsDeposit } from "./ghl-invoice.js";
 import { isMultiListingParent } from "./multi-listing.js";
+
+function round2(n) { return Math.round(n * 100) / 100; }
 
 function resolveSecret(tenant, env, nameKey, inlineKey) {
   if (tenant[nameKey] && env[tenant[nameKey]]) return env[tenant[nameKey]];
@@ -285,9 +286,10 @@ export async function handleReschedule(request, env) {
   const oldRent = snapshot.charges.rentTotal;
   const oldDeposit = snapshot.securityDeposit.total;
   const newRent = round2(newNights * rate);
-  const newDepositCalc = calcSecurityDeposit(
-    newNights, rate, depositConfigFor(tenant), snapshot.charges.cleaningFee
-  );
+  // Deposits are collected natively on the GHL calendar since 2026-12-12.
+  // No tenant carries a Worker-sized deposit any more, so this is
+  // structurally zero; the shape is kept because the snapshot records it.
+  const newDepositCalc = { rule: "disabled", blocks: [], totalDeposit: 0 };
   // A GHL-native security deposit is not the Worker's to resize. GHL set it,
   // GHL's invoice carries it, and the Worker's own engine is "disabled" on such
   // a tenant -- so it returns 0, which would erase the recorded amount and
@@ -567,51 +569,8 @@ export async function handleReschedule(request, env) {
     const deltaFee = round2(totalDelta * feePct);
     deltaFeeForDisplay = deltaFee;
     const chargeAmount = round2(totalDelta + deltaFee);
+    // Identifies the adjustment on the manual-charge settlement below.
     const childId = `${snapshot.bookingId}-RESCHED-${newCheckOut}`;
-
-    // PayPal requires item_total to equal the exact sum of the line items
-    // (ITEM_TOTAL_MISMATCH otherwise). netRentDelta and depositDelta can move
-    // in opposite directions (e.g. a non-tiered deposit rule that isn't
-    // monotonic in nights) while totalDelta is still positive -- itemizing
-    // only the positive component would overstate the visible line items
-    // relative to chargeAmount, which nets in the negative one. Only itemize
-    // separately when both are >= 0; otherwise collapse to a single net line.
-    const canItemizeSeparately = netRentDelta >= 0 && depositDelta >= 0;
-    const adjustmentItems = canItemizeSeparately
-      ? [
-          ...(netRentDelta > 0 ? [{
-            name: "Ajuste de tarifa por cambio de fechas",
-            quantity: "1",
-            unit_amount: { currency_code: cur, value: netRentDelta.toFixed(2) }
-          }] : []),
-          ...(depositDelta > 0 ? [{
-            name: "Ajuste de deposito por cambio de fechas",
-            quantity: "1",
-            unit_amount: { currency_code: cur, value: depositDelta.toFixed(2) }
-          }] : [])
-        ]
-      : [{
-          name: "Ajuste neto por cambio de fechas",
-          quantity: "1",
-          unit_amount: { currency_code: cur, value: totalDelta.toFixed(2) }
-        }];
-    adjustmentItems.push({
-      name: "Tarifa de procesamiento (ajuste)",
-      quantity: "1",
-      unit_amount: { currency_code: cur, value: deltaFee.toFixed(2) }
-    });
-
-    const purchaseUnits = [{
-      reference_id: `${childId}-ADJ`,
-      invoice_id: `${childId}-ADJ`,
-      amount: {
-        currency_code: cur,
-        value: chargeAmount.toFixed(2),
-        breakdown: { item_total: { currency_code: cur, value: chargeAmount.toFixed(2) } }
-      },
-      items: adjustmentItems
-    }];
-
     // Which gateway settles the difference is a fact about THIS booking, not
     // about the account. snapshot.gateway records how the guest actually paid;
     // tenant.gateway is only what the account is configured with today. Reading
@@ -652,8 +611,6 @@ export async function handleReschedule(request, env) {
     // (via netRentDelta above) when the reschedule dropped nights.
     const rentRefundAmt = netRentDelta < 0 ? round2(-netRentDelta) : 0;
     const depositRefundAmt = depositDelta < 0 ? round2(-depositDelta) : 0;
-    const rentCaptureId = snapshot.captures?.RENT?.captureId;
-    const depCaptureId = snapshot.captures?.DEP?.captureId;
     const parts = [];
 
     // Worked out and recorded, never issued -- see the note on refunds in
@@ -878,19 +835,6 @@ export async function handleReschedule(request, env) {
         description: `Rent refund reversal (manager share) — reschedule shortened stay${manualRent ? MANUAL_SUFFIX : ""}`
       });
     }
-    // Deliberately still gated on "issued", unlike the rent above. The rent row
-    // records income that is no longer earned, which is true the moment the
-    // nights are dropped. This row records the guest's own money going back to
-    // them -- until it actually has, the liability is still outstanding, and
-    // writing it early would say a deposit had been returned when it had not.
-    const depositRefundPart = settlement.parts?.find(p => p.type === "deposit_refund_issued");
-    if (depositRefundPart) {
-      rows.push({
-        recipient: "guest", category: "liability", entry_type: "other",
-        amount: depositRefundPart.amount, reference: depositRefundPart.refundId, source: "reschedule",
-        description: "Deposit adjustment refund — reschedule shortened stay"
-      });
-    }
 
     if (rows.length) {
       const result = await writeAndSyncRows(env, tenant, snapshot, rows);
@@ -970,80 +914,4 @@ export async function handleReschedule(request, env) {
     ledgerSync: ledgerOk ? "ok" : "failed", ghlSync: ghlOk ? "ok" : "failed",
     calendarUpdateRequired: !calendar.ok, calendar
   });
-}
-
-// ============================================================= settlement ====
-// Called by payment.js when a reschedule delta-charge order's PayPal
-// capture (or Stripe session) completes. Reuses the existing "Payment
-// Confirmed" GHL workflow -- no new workflow needed on the GHL side.
-export async function settleRescheduleAdjustment(env, tenant, snapshot, capture) {
-  if (snapshot.settled) return { alreadySettled: true };
-
-  const now = new Date().toISOString();
-  snapshot.settled = true;
-  snapshot.capture = capture;
-  snapshot.settledAt = now;
-  await env.BOOKINGS.put(snapshot.bookingId, JSON.stringify(snapshot));
-
-  const parent = await env.BOOKINGS.get(snapshot.parentBookingId, { type: "json" });
-  let ledgerOk = true;
-  let ghlOk = true;
-
-  // This function runs against the CHILD delta-charge booking (a synthetic
-  // snapshot with no .stay/.ghl of its own) -- every ledger/GHL write below
-  // uses `parent`, the real reservation
-  // always updated the PARENT's Order record, never the child's.
-  try {
-    if (parent) {
-      // Payout: split ONLY the rent-delta portion (real rent revenue). Deposit-
-      // delta is pass-through (held); the processing fee is retained -- neither
-      // is income, so neither gets a ledger row.
-      const rows = [];
-      if (snapshot.rentDelta > 0) {
-        const ownerPct = parent.payout?.ownerPct ?? tenant.ownerPct ?? 0.85;
-        const ownerAmt = round2(snapshot.rentDelta * ownerPct);
-        rows.push({
-          recipient: "owner", category: "income", entry_type: "reschedule_charge_owner",
-          amount: ownerAmt, reference: capture.captureId, source: "reschedule",
-          description: `Reschedule adjustment, owner share (rent ${snapshot.rentDelta}, deposit ${snapshot.depositDelta}, fee ${snapshot.deltaFee})`
-        });
-        rows.push({
-          recipient: "manager", category: "income", entry_type: "reschedule_charge_manager",
-          amount: round2(snapshot.rentDelta - ownerAmt), reference: capture.captureId, source: "reschedule",
-          description: `Reschedule adjustment, manager share (rent ${snapshot.rentDelta}, deposit ${snapshot.depositDelta}, fee ${snapshot.deltaFee})`
-        });
-      }
-
-      if (rows.length) {
-        const result = await writeAndSyncRows(env, tenant, parent, rows);
-        if (!result.d1.ok) { console.error(`Reschedule adjustment D1 write failed for ${snapshot.bookingId}: ${result.d1.reason} ${result.d1.error || ""}`); ledgerOk = false; }
-        if (!result.ghl.ok) { console.error(`Reschedule adjustment GHL sync failed for ${snapshot.bookingId}: ${result.ghl.reason} ${result.ghl.error || ""}`); ghlOk = false; }
-      }
-
-      const transactionId = parent.ghl?.transactionId;
-      if (transactionId) {
-        const pit = resolveSecret(tenant, env, "ghlPitSecretName", "ghlPit");
-        if (pit) await updateObjectRecord(pit, parent.locationId, "custom_objects.transactions", transactionId, { payment_status: "paid" });
-      }
-    }
-  } catch (err) {
-    console.error(`Reschedule adjustment ledger sync failed for ${snapshot.bookingId}:`, err.message);
-    ledgerOk = false;
-    ghlOk = false;
-  }
-
-  // Reuse the EXISTING "Payment Confirmed" workflow -- no new GHL build needed.
-  await notifyAndRecord(env, snapshot, tenant.ghlPaymentConfirmedUrl, paymentConfirmedPayload({
-    bookingId: snapshot.bookingId,
-    contactId: snapshot.ghlContactId,
-    amountPaid: capture.gross,
-    depositTotal: snapshot.depositDelta > 0 ? snapshot.depositDelta : 0,
-    // The PARENT booking dates -- this is a delta charge on an existing stay,
-    // and the workflow cares which stay, not which adjustment record.
-    checkIn: parent?.stay?.checkIn,
-    checkOut: parent?.stay?.checkOut,
-    propertyName: snapshot.propertyCode || tenant.brandName,
-  }));
-
-  return { settled: true, ledgerOk, ghlOk };
 }

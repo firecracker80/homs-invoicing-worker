@@ -366,10 +366,9 @@ const namesListing = (lineName, propertyCode) => {
 // 3at3yw3tMEYQ1MWGfHFM, 6% of (945 + 65) plus 6% of (880 + 65) is 117.30, which
 // is the fee on the invoice to the cent.
 //
-// The deposit deliberately does NOT move with it. calcSecurityDeposit is called
-// with a cleaning fee of 0 everywhere else too (booking-composer, and
-// repriceFromInvoice on the single-listing path), because a deposit is sized
-// against the stay rather than against the fees on it.
+// The deposit deliberately does NOT move with it. Since 2026-12-12 the Worker
+// sizes no deposit at all -- deposits are collected natively on the GHL
+// calendar -- so there is nothing here to split in the first place.
 export function applyFees(children, cleaning, addOns, tenant) {
   children.forEach((child, index) => {
     const cleaningAmt = cleaning.perListing?.[index] ?? 0;

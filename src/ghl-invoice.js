@@ -66,8 +66,7 @@
 // as contactId/locationId already do. Keeps onboarding a new client to
 // zero static per-tenant GHL-user config -- it scales across every user in
 // every account without a KV entry per person.
-import { yesNo, isPetFeeName, depositConfigFor, processingFeePctFor } from "./policy.js";
-import { calcSecurityDeposit } from "./deposit-engine.js";
+import { yesNo, isPetFeeName, processingFeePctFor } from "./policy.js";
 
 const GHL_BASE = "https://services.leadconnectorhq.com";
 const GHL_VERSION = "2021-07-28";
@@ -137,8 +136,9 @@ export function bookingIdOf(invoice) {
 // booking-composer.js): snapshot.charges.{cleaningFee,processingFee},
 // snapshot.securityDeposit.total. Currency lives on the TENANT, not the
 // snapshot -- pass it separately.
-// Cleaning is GHL-native now and never appended; the deposit is only here for
-// a "tiered_legacy" tenant (the composer leaves it at 0 for everyone else).
+// Cleaning is GHL-native now and never appended. Since 2026-12-12 the deposit
+// is GHL-native too, so the composer leaves it at 0 for every tenant and this
+// line is only ever written for a pre-existing snapshot that still carries one.
 const DEPOSIT_LINE = "Depósito de seguridad / Security deposit";
 // The guest reads this line, so it is written in the guest's language.
 //
@@ -207,12 +207,17 @@ export const isOurLine = (item) =>
 // Who bills the security deposit.
 //
 // Two different arrangements, and until 2026-10-16 the snapshot could not tell
-// them apart. A "tiered_legacy" tenant (Luminara) has the Worker size the
+// them apart. A "tiered_legacy" tenant (Luminara) had the Worker size the
 // deposit and append DEPOSIT_LINE to the invoice. Every other tenant uses
 // GHL's own native Security Deposit, which is on the draft before the Worker
-// sees it -- so the deposit engine returns 0, securityDeposit.total was
+// sees it -- so the deposit engine returned 0, securityDeposit.total was
 // written as 0, and the Worker recorded no deposit at all for a guest who had
 // paid one.
+//
+// The Worker-billed arm is gone as of 2026-12-12 (no tenant carries the flag,
+// and the engine was deleted), so this is now always false for a new booking.
+// It is KEPT because it is what stops a GHL-native deposit being billed twice,
+// and it is the guard a future Worker-sized deposit would need again.
 //
 // What that cost, on the live Villa Azul cancellation of 2026-10-16: the guest
 // paid 1,754.30 including a 350 native deposit, and the cancellation accounted
@@ -275,7 +280,10 @@ export function repriceFromInvoice(snapshot, tenant, nativeItems) {
   const nights = snapshot.stay.nights || 1;
   const nativeSubtotal = round2(nativeItems.reduce((s, i) => s + lineTotal(i), 0));
   const nightlyRate = round2(rent / nights);
-  const deposit = calcSecurityDeposit(nights, nightlyRate, depositConfigFor(tenant), 0);
+  // Deposits are collected natively on the GHL calendar since 2026-12-12.
+  // No tenant carries a Worker-sized deposit any more, so this is
+  // structurally zero; the shape is kept because the snapshot records it.
+  const deposit = { rule: "disabled", blocks: [], totalDeposit: 0 };
   const feePct = processingFeePctFor(tenant, snapshot);
   const processingFee = round2(feePct * (nativeSubtotal + deposit.totalDeposit));
 

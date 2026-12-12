@@ -5,8 +5,9 @@
 // the snapshot at 0 (or the amount GHL's own invoice line shows, recorded by
 // the enrich path) so older bookings and the ledger keep one shape.
 // The deposit follows the tenant's policy -- see policy.js.
-import { calcSecurityDeposit, round2 } from "./deposit-engine.js";
-import { depositConfigFor, processingFeePctFor, describeCancellationPolicy } from "./policy.js";
+import { processingFeePctFor, describeCancellationPolicy } from "./policy.js";
+
+function round2(n) { return Math.round(n * 100) / 100; }
 
 function nightsBetween(checkIn, checkOut) {
   return Math.round((new Date(checkOut) - new Date(checkIn)) / 86400000);
@@ -17,7 +18,10 @@ function composeBooking(payload, tenantProfile) {
   const nightlyRate = payload.nightlyRate ?? round2(payload.bookingTotal / nights);
   const rentTotal = round2(nights * nightlyRate);
   const cleaningFee = 0;
-  const deposit = calcSecurityDeposit(nights, nightlyRate, depositConfigFor(tenantProfile), cleaningFee);
+  // Deposits are collected natively on the GHL calendar since 2026-12-12.
+  // No tenant carries a Worker-sized deposit any more, so this is
+  // structurally zero; the shape is kept because the snapshot records it.
+  const deposit = { rule: "disabled", blocks: [], totalDeposit: 0 };
 
   // Processing fee: guest-paid, applied to rent + deposit. Zero unless the
   // account takes PayPal -- see processingFeePctFor in policy.js.
@@ -30,45 +34,6 @@ function composeBooking(payload, tenantProfile) {
   const basis = rentTotal;
   const ownerAmt = round2(basis * tenantProfile.ownerPct);
   const managerAmt = round2(basis - ownerAmt);
-
-  const rentUnit = {
-    reference_id: `${payload.bookingId}-RENT`,
-    invoice_id: `${payload.bookingId}-RENT`,
-    amount: {
-      currency_code: tenantProfile.currency || "USD",
-      value: round2(rentTotal + cleaningFee + processingFee).toFixed(2),
-      breakdown: { item_total: { currency_code: tenantProfile.currency || "USD", value: round2(rentTotal + cleaningFee + processingFee).toFixed(2) } }
-    },
-    items: [
-      {
-        name: `Estadía — ${nights} noche${nights === 1 ? "" : "s"}`,
-        quantity: String(nights),
-        unit_amount: { currency_code: tenantProfile.currency || "USD", value: nightlyRate.toFixed(2) }
-      },
-      ...(processingFee > 0 ? [{
-        name: "Tarifa de procesamiento de pago",
-        quantity: "1",
-        unit_amount: { currency_code: tenantProfile.currency || "USD", value: processingFee.toFixed(2) }
-      }] : [])
-    ]
-  };
-
-  const depositUnit = deposit.totalDeposit > 0 ? {
-    reference_id: `${payload.bookingId}-DEP`,
-    invoice_id: `${payload.bookingId}-DEP`,
-    amount: {
-      currency_code: tenantProfile.currency || "USD",
-      value: deposit.totalDeposit.toFixed(2),
-      breakdown: { item_total: { currency_code: tenantProfile.currency || "USD", value: deposit.totalDeposit.toFixed(2) } }
-    },
-    items: deposit.blocks.map(b => ({
-      name: deposit.blocks.length > 1
-        ? `Depósito de seguridad (reembolsable) — bloque ${b.block}`
-        : "Depósito de seguridad (reembolsable)",
-      quantity: "1",
-      unit_amount: { currency_code: tenantProfile.currency || "USD", value: b.amount.toFixed(2) }
-    }))
-  } : null;
 
   const snapshot = {
     bookingId: payload.bookingId,
@@ -166,7 +131,7 @@ function composeBooking(payload, tenantProfile) {
     }
   };
 
-  return { snapshot, purchaseUnits: [rentUnit, ...(depositUnit ? [depositUnit] : [])] };
+  return { snapshot };
 }
 
 export { composeBooking, nightsBetween };

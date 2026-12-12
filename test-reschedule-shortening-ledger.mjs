@@ -198,45 +198,4 @@ const minorOf = (t) => rowsOfType(t).reduce((s, r) => s + r.amountMinor, 0);
   console.log("5) A refund the gateway cannot issue is announced, with its amount");
 }
 
-// ---- 6. the deposit is NOT treated the same way ---------------------
-// The rent row records income that stopped being earned, which is true the
-// moment the nights are dropped. The deposit row records the guest's own money
-// going back to them. Until it actually has, the liability is still
-// outstanding, and writing the row early would say a deposit had been returned
-// when it had not. So this one stays gated on the refund being issued.
-{
-  ledgerRows = []; notifies = [];
-  // A deposit only exists at all on the legacy policy; everyone else collects
-  // it through GHL's own fees.
-  const depositTenant = { ...baseTenant, depositPolicy: "tiered_legacy", deposit: { rule: "per_night", amount: 50 } };
-  await kv.put(LOC, JSON.stringify(depositTenant));
-
-  const checkIn = dayOffset(60);
-  const snap = paidSnapshot({ gateway: "ghl_invoice", captureId: null, checkIn });
-  snap.stay.checkOut = dayOffset(65);
-  snap.securityDeposit = { total: 250, blocks: [{ block: 1, nights: 5, amount: 250 }], status: "held" };
-  await kv.put(BOOKING, JSON.stringify(snap));
-
-  const res = await worker.fetch({
-    method: "POST", url: "https://w.dev/reschedule",
-    json: async () => ({ bookingId: BOOKING, newCheckIn: checkIn, newCheckOut: dayOffset(62), reason: "test" }),
-    headers: hdr("admin123"),
-  }, env);
-  const body = await res.json();
-
-  assert.strictEqual(body.depositDelta, -150, "three nights at 50 less deposit is owed back");
-  assert.ok(body.settlement.parts.some((p) => p.type === "deposit_refund_needed_manual"),
-    "and with no capture behind it, a person has to return it");
-
-  assert.strictEqual(ledgerRows.filter((r) => r.description.includes("Deposit adjustment")).length, 0,
-    "so nothing yet says the deposit went back");
-  assert.ok(ledgerRows.some((r) => r.entry_type === "reschedule_refund_owner"),
-    "while the rent on the same reschedule is reversed, because that is a different kind of fact");
-  // 324 of rent (the legacy policy keeps a 20% admin fee out of the 405
-  // dropped) plus the 150 of deposit. Both are money a person has to move.
-  assert.strictEqual(notifies.at(-1).manualRefundTotal, "474.00",
-    "and both amounts are named to whoever has to pay them");
-  console.log("6) A deposit not yet returned is not recorded as returned, though the rent beside it reverses");
-}
-
 console.log("\nPASS — shortening a stay reverses the rent it dropped, whoever has to move the money.");

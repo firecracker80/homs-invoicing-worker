@@ -5,7 +5,6 @@
 // All paths converge on settle(), which is idempotent: a booking settles once,
 // no matter how many of these fire or in what order.
 
-import { settleRescheduleAdjustment } from "./reschedule.js";
 import { writeLedgerEntries, recordGhlSync } from "./ledger.js";
 import { isMultiListingParent } from "./multi-listing.js";
 import { notifyAndRecord } from "./cancellation.js";

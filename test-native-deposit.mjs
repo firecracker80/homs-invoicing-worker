@@ -31,7 +31,7 @@
 import assert from "node:assert";
 import {
   enrichAndSendInvoice, buildAppendItems, nativeDepositTotal,
-  workerBillsDeposit, DEPOSIT_GHL_NATIVE, DEPOSIT_WORKER,
+  workerBillsDeposit, DEPOSIT_GHL_NATIVE,
 } from "./src/ghl-invoice.js";
 
 global.Response = class { constructor(b, i = {}) { this.body = b; this.status = i.status || 200; } async json() { return JSON.parse(this.body); } };
@@ -129,40 +129,9 @@ assert.strictEqual(depositLines.length, 1,
 assert.strictEqual(depositLines[0].name, "Security Deposit", "and it is GHL's line, untouched");
 assert.deepStrictEqual(buildAppendItems(snap1, casaBonita).filter(isDepositLine), [],
   "buildAppendItems must append nothing deposit-shaped for a native deposit");
+assert.ok(!workerBillsDeposit(snap1),
+  "workerBillsDeposit is false for a GHL-native deposit, so the Worker never bills it twice");
 console.log("3) The Worker appends no deposit line of its own beside GHL's");
-
-// ---- 4. a Worker-billed deposit still works ------------------------------
-// The equivalence guard. Luminara pays for this fix if the native branch
-// swallowed its case: its deposit IS the Worker's to size and to bill, and
-// dropping its line would stop it collecting one at all.
-const luminara = { ...casaBonita, locale: "es-ES", depositPolicy: "tiered_legacy", deposit: { rule: "tiered" } };
-const snapL = freshSnapshot();
-let putL = null;
-await enrichAndSendInvoice({
-  env: {}, locationId: LOC, invoiceId: "inv1", snapshot: snapL, tenant: luminara,
-  userId: "u1", contact: { id: "c1", name: "L", email: "g@example.com" },
-}, async (url, opts = {}) => {
-  const ok = (o) => ({ ok: true, status: 200, text: async () => JSON.stringify(o), json: async () => o });
-  if (opts.method === "PUT") { putL = JSON.parse(opts.body); return ok({}); }
-  if (String(url).includes("/send")) return ok({ invoice: { _id: "inv1" } });
-  if (String(url).includes("/invoices/inv1")) return ok({
-    _id: "inv1", name: "L", currency: "USD", invoiceNumber: "000036",
-    issueDate: "2026-10-16T04:00:00.000Z", dueDate: "2026-10-27T03:59:59.999Z",
-    // No native deposit line: this account does not use GHL's.
-    invoiceItems: nativeItems().filter((i) => !isDepositLine(i)),
-    businessDetails: { name: "Luminara" },
-  });
-  return ok({});
-});
-assert.strictEqual(snapL.securityDeposit.source, DEPOSIT_WORKER,
-  "a tenant whose own engine sizes the deposit still owns it");
-assert.ok(snapL.securityDeposit.total > 0, "and still has one");
-assert.ok(snapL.securityDeposit.blocks.length > 0, "with its blocks, which only the engine produces");
-assert.strictEqual((putL.invoiceItems || []).filter(isDepositLine).length, 1,
-  "and the Worker still bills it, since nothing else will");
-assert.ok(workerBillsDeposit(snapL), "workerBillsDeposit separates the two arrangements");
-assert.ok(!workerBillsDeposit(snap1), "and does not confuse them");
-console.log(`4) A tiered_legacy tenant still sizes (${snapL.securityDeposit.total}) and bills its own deposit`);
 
 // ---- 5. nativeDepositTotal never reads the stay as a deposit -------------
 // Index 0 is the stay. A property called "Villa Depósito" would otherwise have

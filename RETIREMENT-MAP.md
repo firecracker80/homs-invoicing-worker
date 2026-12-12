@@ -5,7 +5,7 @@ deposits since this Worker was written. Yari asked (2026-10-13) whether parts of
 it can now be retired. This is the answer, grounded in what the three live
 tenants actually use rather than in what the code can do.
 
-State as of 2026-10-15:
+State as of 2026-10-15 (tenant table below; see the dated notes further down for what changed on 2026-12-12):
 
 | | strategy | deposit | gateway | fee |
 |---|---|---|---|---|
@@ -171,7 +171,12 @@ that reduce that owner's payout. GHL has an Expenses object but no notion of
 whose cost it is.
 
 **Multi-listing bundling.** `multi-listing.js` — one reservation across several
-listings, priced and cancelled as a unit. GHL has no concept of it.
+listings, priced and cancelled as a unit. **GHL does have bundling**: it shipped
+bundled Rentals bookings as a per-account toggle (one booking id, several
+listings), as this file's own header records. What stays here is the per-listing
+money and the fact that one leg cannot be cancelled or shortened on its own —
+not the bundling itself. Corrected 2026-12-12; the earlier wording overstated
+the gap, which is how a retirable piece gets protected forever.
 
 **Provisioning and schema verification.** `provision.js`, `webhook-seed.js`, and
 the dashboard's schema fingerprint. This is what makes a new client account
@@ -189,14 +194,26 @@ reproducible.
    comments refreshed.
 3. ~~Decide on `otaRate`~~ — **removed 2026-10-15**. Zero rows in the shadow
    category across the whole ledger; it had never run.
-4. **Audit the BOOKINGS KV for outstanding PayPal captures**, then delete the
-   Worker's checkout path.
-5. **Ask Luminara about the deposit model.** Everything else waits on that.
+4. ~~Audit the BOOKINGS KV for outstanding PayPal captures, then delete the
+   Worker's checkout path~~ — **the checkout remnants were deleted 2026-12-12**
+   (~210 lines). The audit turned out not to gate them: what it protects is
+   `ledger.js`'s `cap?.captureId` fallback, which stays. Everything removed was
+   either an unused local or a block behind a condition that cannot be true.
+5. ~~Ask Luminara about the deposit model~~ — **answered 2026-12-12: Luminara is
+   retired and never coming back.** Its tenant record was deleted from the
+   production TENANTS KV, `deposit-engine.js` and the `tiered_legacy`
+   cancellation ladder were removed, and deposits are now collected natively on
+   the GHL calendar. `workerBillsDeposit` was deliberately kept — see the
+   README's deposit section for why.
 
 Step 1 is done (2026-10-15): ~200 lines across five files, no behaviour change
 on any live account. Step 2 turned out to be blocked by missing config rather
-than ready to delete. Step 4 is the big one — a few hundred lines — and
-needs the capture audit first. Step 5 is a client conversation, not a code task.
+than ready to delete. Steps 4 and 5 were both completed 2026-12-12, together
+removing ~490 lines with the suite green at 105 passing before and after.
+
+**Live tenants as of 2026-12-12: two.** Casa Bonita (DEMO-HOMS) and YV Guest
+Properties. Luminara's record was deleted that day. La Casita de Adri was never
+a tenant record at all — the store only ever held those three keys.
 
 Nothing here touches the ledger, the statements, the repricing or the
 enrichment, which is where the Worker's value actually is.
