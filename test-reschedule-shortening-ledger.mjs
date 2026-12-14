@@ -148,14 +148,26 @@ const minorOf = (t) => rowsOfType(t).reduce((s, r) => s + r.amountMinor, 0);
 
   assert.strictEqual(minorOf("reschedule_admin_fee_owner") + minorOf("reschedule_admin_fee_manager"), 27000,
     "the fee is earned");
-  assert.strictEqual(minorOf("reschedule_refund_owner") + minorOf("reschedule_refund_manager"), -13500,
-    "and the 135 actually owed back comes off -- the two together are the 405 that stopped being earned");
+
+  // CORRECTED 2026-12-14. This asserted -13500 -- lostRent minus the admin fee,
+  // i.e. only the part being handed back -- while the fee rows above added the
+  // fee as new income. The fee landed twice: once inside the original rent,
+  // which was never taken off, and again as its own row. The ledger netted
+  // +135 on a change that cost the booking 135, reading 270 high.
+  //
+  // Settlement credits the whole stay (ledger.js writes rent_split_* from
+  // payout.owner/manager), so the 405 of dropped nights WAS booked as income
+  // and has to come off in full. /cancel has always worked this way: reverse
+  // the amounts booked at settlement exactly, then add the retained charge
+  // back as its own line.
+  assert.strictEqual(minorOf("reschedule_refund_owner") + minorOf("reschedule_refund_manager"), -40500,
+    "the whole 405 that stopped being earned comes off, and the fee above puts the retained 270 back");
 
   const net = minorOf("reschedule_admin_fee_owner") + minorOf("reschedule_admin_fee_manager")
     + minorOf("reschedule_refund_owner") + minorOf("reschedule_refund_manager");
-  assert.strictEqual(net, 13500,
-    "so a shortened stay nets to the fee retained, not to the fee ADDED on top of the rent it replaced");
-  console.log("3) The admin fee and the rent reversal are both written, so the change nets to what was kept");
+  assert.strictEqual(net, -13500,
+    "so a shortened stay nets to the 135 actually given back -- not to the fee added on top of rent that was never reversed");
+  console.log("3) The admin fee and the full rent reversal are both written, so the change nets to the money given back");
 }
 
 // ---- 4. a capture on the booking changes nothing about the money ----------
@@ -196,6 +208,28 @@ const minorOf = (t) => rowsOfType(t).reduce((s, r) => s + r.amountMinor, 0);
   assert.strictEqual(notifies.at(-1).refundFailed, "no",
     "and nothing was attempted, so nothing failed");
   console.log("5) A refund the gateway cannot issue is announced, with its amount");
+}
+
+// ---- 6. the 100% tier: the fee IS the whole dropped rent -----------------
+// A guest who has already checked in is charged in full for the nights they
+// drop, so there is nothing to refund -- and that used to mean there was no
+// rent_refund_ part, so nothing reversed, while the full lostRent was still
+// added as a fee. The change booked the dropped nights a second time.
+//
+// Reversing on the drop rather than on the refund is what fixes it: the 405
+// comes off, the 405 fee goes on, and the net is nil, which is what "charged in
+// full for nights you are not taking" means.
+{
+  await shorten({ startsIn: -1 });
+  const fee = minorOf("reschedule_admin_fee_owner") + minorOf("reschedule_admin_fee_manager");
+  const reversal = minorOf("reschedule_refund_owner") + minorOf("reschedule_refund_manager");
+
+  assert.ok(fee > 0, "the checked-in tier charges for the dropped nights");
+  assert.strictEqual(reversal, -fee,
+    `the dropped nights must come off even when none of the money goes back. Fee ${fee}, reversal ${reversal}`);
+  assert.strictEqual(fee + reversal, 0,
+    "so a stay shortened after check-in nets to nothing, instead of booking the dropped nights twice");
+  console.log("6) After check-in the fee and the reversal cancel, instead of counting the nights twice");
 }
 
 console.log("\nPASS — shortening a stay reverses the rent it dropped, whoever has to move the money.");

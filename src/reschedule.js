@@ -940,11 +940,33 @@ export async function handleReschedule(request, env) {
     // income reverses on the terms /cancel has always used: referenced by the
     // gateway refund id when there is one, and by MANUAL_REFUND_REF when a
     // person still has to issue it, with the description saying which.
+    // REVERSE THE WHOLE OF THE DROPPED RENT, NOT ONLY THE PART BEING HANDED BACK.
+    //
+    // This reversed `rentRefundPart.amount` -- lostRent MINUS the admin fee --
+    // while the fee rows above added the fee as new income. The fee was
+    // therefore counted twice: once inside the original rent, which was never
+    // taken off, and again as its own row. On the 405/270 case the ledger
+    // netted +135 where the booking had just lost 135 of income; it read 270
+    // high, and the statement showed a date change making money.
+    //
+    // /cancel has always had the shape this needs (cancellation.js): reverse
+    // "the amounts booked at settlement, reversed exactly", then add the
+    // retained charge back as its own line. A shortening is a partial
+    // cancellation, so it reverses the dropped nights in full and lets the
+    // reschedule_admin_fee_* rows put the retained part back.
+    //
+    // Gating on rentRefundPart was a second way to get this wrong. At the 100%
+    // tier -- a guest who has already checked in -- the fee IS the whole lost
+    // rent, so there is nothing to refund, so there was no part, so nothing
+    // reversed while the full lostRent was still added as a fee. The gate is
+    // now the drop itself; the refund part only decides how the row is
+    // referenced and whether it says a person still owes the money.
     const rentRefundPart = settlement.parts?.find(p => p.type.startsWith("rent_refund_"));
-    if (rentRefundPart) {
-      const manualRent = !rentRefundPart.refundId;
-      const refundRef = rentRefundPart.refundId || MANUAL_REFUND_REF;
-      const ownerShare = round2(rentRefundPart.amount * ownerPct);
+    const droppedRent = round2(cancellationInfo?.lostRent ?? 0);
+    if (droppedRent > 0) {
+      const manualRent = !rentRefundPart?.refundId;
+      const refundRef = rentRefundPart?.refundId || MANUAL_REFUND_REF;
+      const ownerShare = round2(droppedRent * ownerPct);
       rows.push({
         recipient: "owner", category: "income", entry_type: "reschedule_refund_owner",
         amount: -ownerShare, reference: refundRef, source: "reschedule",
@@ -952,7 +974,7 @@ export async function handleReschedule(request, env) {
       });
       rows.push({
         recipient: "manager", category: "income", entry_type: "reschedule_refund_manager",
-        amount: -round2(rentRefundPart.amount - ownerShare), reference: refundRef, source: "reschedule",
+        amount: -round2(droppedRent - ownerShare), reference: refundRef, source: "reschedule",
         description: `Rent refund reversal (manager share) — reschedule shortened stay${manualRent ? MANUAL_SUFFIX : ""}`
       });
     }
