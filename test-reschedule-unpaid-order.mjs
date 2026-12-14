@@ -27,6 +27,8 @@
 // the two calls distinguishes them.
 import assert from "node:assert/strict";
 
+const round2 = (n) => Math.round(n * 100) / 100;
+
 global.Response = class {
   constructor(b, i = {}) { this.body = b; this.status = i.status || 200; }
   async json() { return JSON.parse(this.body); }
@@ -105,10 +107,16 @@ await kv.put("BK-UNPAID", JSON.stringify({
   stay: { checkIn: "2030-03-08", checkOut: "2030-03-11", nights: 3, nightlyRate: 175 },
   charges: {
     rentTotal: 525, cleaningFee: 65, processingFee: 74.4, feePct: 0.06, grandTotal: 1314.4,
+    // BOTH, because repriceFromInvoice writes both at booking time and
+    // earnedAddOns reads `addOns`, not `addOnDetail`. Seeding only the detail
+    // left the add-on invisible to every sum in the Worker, so this harness
+    // disagreed with the live control booking it is modelling.
+    addOns: 300,
     addOnDetail: [{ name: "Pet Fee", amount: 300 }],
   },
   securityDeposit: { total: 350 },
-  payout: { basis: 525, ownerPct: 0.85, owner: 446.25, manager: 78.75 },
+  // basis = rent + earned add-ons, as repriceFromInvoice leaves it: 525 + 300.
+  payout: { basis: 825, ownerPct: 0.85, owner: 701.25, manager: 123.75 },
 }));
 
 const res = await worker.fetch({
@@ -166,6 +174,25 @@ console.log("3) the lines GHL stripped on the move are put back");
   // And nothing is billed twice -- ensure-present, never append.
   assert.equal(items.filter((i) => String(i.name).toLowerCase() === "pet fee").length, 1);
   assert.equal(items.filter((i) => String(i.name).toLowerCase() === "cleaning fee").length, 1);
+}
+
+console.log("4) the commission basis follows the stay");
+{
+  // The defect this guards is invisible from the invoice: the guest's bill was
+  // already correct while payout.basis still described the old stay, and
+  // src/ledger.js reads that stored figure at settlement instead of
+  // recomputing it. Measured on the control booking 2026-12-14 -- rent
+  // 525 -> 700, basis stayed 825, owner would have been credited 701.25
+  // instead of 850.
+  const after = await kv.get("BK-UNPAID", { type: "json" });
+
+  assert.equal(after.charges.rentTotal, 700, "rent should be 4 nights");
+  assert.equal(after.payout.basis, 1000,
+    `basis must be the new rent plus earned add-ons (700 + 300), not the old stay's ${after.payout.basis}`);
+  assert.equal(after.payout.owner, 850, "owner is 85% of the new basis");
+  assert.equal(after.payout.manager, 150, "manager takes the remainder");
+  assert.equal(round2(after.payout.owner + after.payout.manager), after.payout.basis,
+    "the split must still add up to the basis");
 }
 
 console.log("\nall assertions passed");

@@ -446,6 +446,41 @@ export async function handleReschedule(request, env) {
       snapshot.charges.grandTotal = grandTotal;
       snapshot.securityDeposit.total = newDeposit;
       snapshot.securityDeposit.blocks = newDepositCalc.blocks;
+
+      // THE COMMISSION BASIS HAS TO FOLLOW THE STAY.
+      //
+      // repriceFromInvoice sets payout.basis = rent + earned add-ons when a
+      // booking is first priced, and it is the ONLY thing that writes that
+      // field -- it is called from enrichAndSendInvoice and nowhere else. At
+      // settlement src/ledger.js reads `snapshot.payout.basis` as stored; it
+      // never recomputes from charges. So a reschedule that moved rent and
+      // left basis alone paid the owner on the stay the guest is no longer
+      // taking, silently, with the guest's invoice already correct.
+      //
+      // Measured on the control booking 2026-12-14: lengthening 3 nights to 4
+      // took rent 525 -> 700 and the invoice 1314.40 -> 1499.90 while basis
+      // stayed at 825. Settling there would have credited the owner 701.25
+      // instead of 850 -- short 148.75, exactly 85% of the rent increase.
+      //
+      // earnedAddOns is the expression ledger.js exports for this very reason:
+      // "those two being separate expressions of the same rule is exactly how
+      // the record went stale in the first place". Use it rather than a second
+      // copy of the sum.
+      //
+      // UNPAID ONLY, deliberately. Nothing has posted to the ledger on this
+      // path, so payout is still purely forward-looking. The settled path
+      // below is left alone: its rows already carry the old basis, and
+      // cancellation.js reads snapshot.payout.owner to size refund reversals,
+      // so rewriting basis there would put the snapshot and the rows into
+      // disagreement instead of fixing anything.
+      if (snapshot.payout) {
+        const basisPct = snapshot.payout.ownerPct ?? tenant.ownerPct ?? 0.85;
+        const newBasis = round2(newRent + earnedAddOns(snapshot));
+        snapshot.payout.basis = newBasis;
+        snapshot.payout.owner = round2(newBasis * basisPct);
+        snapshot.payout.manager = round2(newBasis - snapshot.payout.owner);
+      }
+
       snapshot.reschedules = [...(snapshot.reschedules || []), {
         at: new Date().toISOString(), from: oldStayU,
         to: { checkIn: newCheckIn, checkOut: newCheckOut, nights: newNights },
