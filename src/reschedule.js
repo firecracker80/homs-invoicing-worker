@@ -702,6 +702,32 @@ export async function handleReschedule(request, env) {
     newRent + snapshot.charges.cleaningFee + earnedAddOns(snapshot)
       + snapshot.charges.processingFee + newDeposit
   );
+
+  // A LENGTHENED SETTLED STAY HAS TO CREDIT SOMEBODY.
+  //
+  // Moved by exactly rentDelta, never recomputed from charges, and that
+  // distinction is the whole point. On the unpaid path nothing has posted yet,
+  // so basis is recomputed from scratch. Here the ledger already holds rows
+  // written on the old basis, so the snapshot may only move by the same amount
+  // the rows below move -- recomputing would silently absorb any earlier drift
+  // into a figure the ledger never agreed to.
+  //
+  // Rent only: a date move changes neither add-ons nor the cleaning fee, so
+  // rentDelta IS the whole change to the commission basis.
+  //
+  // Paired with the reschedule_charge_* rows further down. Both are derived
+  // from this same rentDelta so they cannot disagree; the rows are written
+  // after this because the ledger block is where every reschedule row is
+  // assembled, and a failed write is reported as ledgerOk: false exactly as it
+  // already is for a shortening.
+  const extensionOwnerShare = rentDelta > 0
+    ? round2(rentDelta * (snapshot.payout?.ownerPct ?? tenant.ownerPct ?? 0.85))
+    : 0;
+  if (rentDelta > 0 && snapshot.payout) {
+    snapshot.payout.basis = round2((snapshot.payout.basis ?? 0) + rentDelta);
+    snapshot.payout.owner = round2((snapshot.payout.owner ?? 0) + extensionOwnerShare);
+    snapshot.payout.manager = round2((snapshot.payout.manager ?? 0) + round2(rentDelta - extensionOwnerShare));
+  }
   // The calendar move runs BEFORE the invoice reprice, and the order is
   // load-bearing. It used to run ~150 lines further down, after the ledger sync.
   //
@@ -857,6 +883,46 @@ export async function handleReschedule(request, env) {
         recipient: "manager", category: "income", entry_type: "reschedule_admin_fee_manager",
         amount: round2(cancellationInfo.adminFee - ownerAmt), reference: eventRef, source: "reschedule",
         description: `Reschedule admin fee (manager share), tier ${cancellationInfo.tier}`
+      });
+    }
+
+    // Rent income ADDED for nights the guest did not have before.
+    //
+    // The mirror of the reversal below, and it was missing outright: rows were
+    // assembled only for a shortening -- an admin fee, a refund reversal -- so
+    // a LENGTHENED settled stay billed the guest for the extra nights and
+    // credited nobody at all.
+    //
+    // Probed 2026-12-14 on a 5 -> 7 night settled stay: rent went 675 -> 945,
+    // the guest was asked for 286.20, payout stayed at basis 675 / owner
+    // 573.75, and the ledger got ZERO rows. The owner's 229.50 share of the
+    // 270 never existed anywhere.
+    //
+    // Written whether or not the cash has arrived, which is the convention the
+    // reversal below already argues for -- the nights are added the moment the
+    // dates move. The description says the money is still owed, the way
+    // MANUAL_SUFFIX marks a refund nobody has issued, so a statement cannot
+    // read it as cash received.
+    //
+    // reschedule_charge_owner / _manager are not new slugs. src/reports.js has
+    // carried statement labels for both, in English and Spanish, the whole
+    // time -- "Additional rent from date change" -- while nothing anywhere
+    // wrote a row of either type. The reader was built and the writer never
+    // was. test-statement-scope.mjs catches an entry_type with no label, which
+    // is how the pair got found.
+    if (rentDelta > 0) {
+      const owedNote = settlement.type === "invoice_balance_due"
+        ? " — added to the guest's invoice, not yet paid"
+        : " — additional charge still to be collected";
+      rows.push({
+        recipient: "owner", category: "income", entry_type: "reschedule_charge_owner",
+        amount: extensionOwnerShare, reference: eventRef, source: "reschedule",
+        description: `Rent for nights added by a reschedule${owedNote}`
+      });
+      rows.push({
+        recipient: "manager", category: "income", entry_type: "reschedule_charge_manager",
+        amount: round2(rentDelta - extensionOwnerShare), reference: eventRef, source: "reschedule",
+        description: `Rent for nights added by a reschedule (manager share)${owedNote}`
       });
     }
 
