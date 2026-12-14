@@ -29,11 +29,12 @@
 //               readable: GET /forms/ lists id and name per account (13 in
 //               DEMO-HOMS, 2026-12-10). Two of these keys sat under `manual` on
 //               the strength of the webhook reasoning, and the claim was simply
-//               untrue for forms -- which is how DEMO-HOMS came to point
-//               wghl_inspeccion_url at the ENGLISH form while
+//               untrue for forms -- which is how DEMO-HOMS came to point the
+//               then-named wghl_inspeccion_url at the ENGLISH form while
 //               wghl_solicitud_del_huesped_url pointed at the Spanish one. The
 //               template is what every client inherits, so that crossed pair
-//               propagates.
+//               propagates. (That inspection key was retired 2026-12-14; the
+//               guest-request key below is the only localized_form key left.)
 //
 //               `get-forms` returns no url, and the host cannot be derived (each
 //               account may have its own link domain, and the template account's
@@ -45,6 +46,37 @@
 //               It can only ever swap between the two named forms. If the id
 //               currently stored is neither, it blocks and asks, because the
 //               client may have pointed it somewhere deliberate.
+//
+//   lookup_id - the ID (bare, not a URL) of a form or survey belonging to THIS
+//               account, resolved by name. Added 2026-12-14: the DEMO-HOMS
+//               trigger links for check-in, check-out, inspection and the
+//               Spanish guest survey are now assembled from `wform_domain` plus
+//               an ID, instead of each holding a whole URL. An account without
+//               these points its links at nothing, or worse, back at the
+//               template.
+//
+//               Differs from localized_form in two ways that matter. It stores
+//               an id, so there is no host to preserve and a blank slot CAN be
+//               filled -- localized_form has to block on blank because it can
+//               only rewrite a host it already has. And both languages are
+//               filled regardless of the client's own language: the Spanish
+//               inspection link has to work on an English account, because the
+//               cleaner may not read English even when the host does.
+//
+//               A stored id that belongs to no form/survey of this account is
+//               treated as a template leftover and replaced WITHOUT
+//               overwrite:true, because a snapshot carries DEMO-HOMS ids and an
+//               id from another account is never a deliberate choice -- it is
+//               a link that silently resolves into the template. A stored id
+//               that IS another form of this same account is left alone: that
+//               one could well be deliberate. Nothing is written when the list
+//               cannot be read, or when the name matches zero or several.
+//
+//   fixed     - a constant from the blueprint, written ONLY into a blank slot
+//               and never over an existing value, not even with overwrite:true.
+//               The one key using it is the link host, which a client may later
+//               replace with their own domain; clobbering that on a routine
+//               re-run would break every link in the account.
 
 export const BLUEPRINT = [
   // --- Group A: client identity, from the onboarding quiz ---
@@ -144,12 +176,68 @@ export const BLUEPRINT = [
     label: "Guest request form",
     formNames: { en: "Guest Request", es: "Solicitud del Huésped" },
   },
+  // RETIRED 2026-12-14 (Yari): wghl_inspeccion_url is gone from the blueprint.
+  // The inspection link is now assembled from wform_domain + winspection_form_id_en
+  // / _es (Group F), which is both languages at once rather than one or the
+  // other. Verified before removing: DEMO-HOMS's WInspection Form ID EN already
+  // held 0G0o4vNCT7DM7V9TRs6W, the exact form id the old URL pointed at, so the
+  // Group F keys fully supersede it.
+  //
+  // The custom value itself is NOT deleted -- nothing in this file ever deletes
+  // (invariant 2 in provision.js). It simply stops being reconciled, and now
+  // shows up under `extras` instead.
+
+  // --- Group F: trigger-link parts, added 2026-12-14 ---
+  // See the lookup_id and fixed policy notes above for why these are ids rather
+  // than URLs, and why both inspection languages are filled on every account.
+  //
+  // The two-sources-of-truth problem these once had with wghl_inspeccion_url is
+  // resolved: that key was retired 2026-12-14 (see the note in Group E's place).
+  // These are now the only blueprint-managed source for the inspection link.
   {
-    slug: "wghl_inspeccion_url",
-    name: "WGHL Inspeccion URL",
-    policy: "localized_form",
-    label: "Inspection form",
-    formNames: { en: "Inspection", es: "Inspección" },
+    slug: "wform_domain",
+    name: "WForm Domain",
+    policy: "fixed",
+    value: "https://links.dt-cs.com",
+    label: "Form link domain",
+  },
+  {
+    slug: "wcheckin_form_id",
+    name: "WCheckin Form ID",
+    policy: "lookup_id",
+    label: "Check-in form ID",
+    lookup: { kind: "form", name: "Check In" },
+  },
+  {
+    slug: "wcheckout_form_id",
+    name: "WCheckout Form ID",
+    policy: "lookup_id",
+    label: "Check-out form ID",
+    lookup: { kind: "form", name: "Check Out" },
+  },
+  // "Inspection" and "Inspección" survive accent-stripping as distinct strings
+  // ("inspection" vs "inspeccion" -- ct against cc), so normalizeName separates
+  // them. Checked 2026-12-14 against CjtoG6ZoIxZ7HAsSLnod, which holds both.
+  {
+    slug: "winspection_form_id_en",
+    name: "WInspection Form ID EN",
+    policy: "lookup_id",
+    label: "Inspection form ID (EN)",
+    lookup: { kind: "form", name: "Inspection" },
+  },
+  {
+    slug: "winspection_form_id_es",
+    name: "WInspection Form ID ES",
+    policy: "lookup_id",
+    label: "Inspection form ID (ES)",
+    lookup: { kind: "form", name: "Inspección" },
+  },
+  {
+    slug: "wguest_survey_id_es",
+    name: "WGuest Survey ID ES",
+    policy: "lookup_id",
+    label: "Guest survey ID (ES)",
+    lookup: { kind: "survey", name: "Guest Survey - ES" },
   },
 ];
 
@@ -199,4 +287,10 @@ export function generatePin(length = 8) {
 export function derivedValue(slug, { locationId }) {
   if (slug === "wlocation_id") return locationId;
   return null;
+}
+
+// The constant a `fixed` key carries. Kept on the entry rather than in a lookup
+// table here, so the value sits beside the key it belongs to.
+export function fixedValue(entry) {
+  return entry?.value ?? null;
 }

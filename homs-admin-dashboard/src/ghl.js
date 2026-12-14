@@ -555,3 +555,21 @@ export async function fetchForms(pit, locationId, { pageLimit = 50, cap = 500 } 
   }
   return out;
 }
+
+// Same shape as fetchForms, different collection key: the surveys endpoint
+// returns { surveys: [{ id, locationId, name }], total }, not { forms }.
+// Verified 2026-12-14 against CjtoG6ZoIxZ7HAsSLnod (3 surveys).
+export async function fetchSurveys(pit, locationId, { pageLimit = 50, cap = 500 } = {}) {
+  const out = [];
+  for (let skip = 0; out.length < cap; skip += pageLimit) {
+    const res = await ghlRequest(
+      pit,
+      "GET",
+      `/surveys/?locationId=${encodeURIComponent(locationId)}&limit=${pageLimit}&skip=${skip}`,
+    );
+    const batch = res?.surveys || [];
+    out.push(...batch);
+    if (batch.length < pageLimit) break;
+  }
+  return out;
+}

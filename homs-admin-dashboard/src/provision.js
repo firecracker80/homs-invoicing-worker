@@ -19,8 +19,8 @@
 //      existing one - otherwise every run would rotate the client's secrets.
 //   4. Missing input means "leave alone", never "blank it".
 
-import { BLUEPRINT, slugFromFieldKey, generateSecret, generatePin, derivedValue } from "./blueprint.js";
-import { fetchCustomValues, createCustomValue, updateCustomValue, fetchForms, getLocation } from "./ghl.js";
+import { BLUEPRINT, slugFromFieldKey, generateSecret, generatePin, derivedValue, fixedValue } from "./blueprint.js";
+import { fetchCustomValues, createCustomValue, updateCustomValue, fetchForms, fetchSurveys, getLocation } from "./ghl.js";
 
 const isBlank = (v) => v === undefined || v === null || String(v).trim() === "";
 
@@ -75,7 +75,7 @@ export class WrongAccountError extends Error {
 
 // Builds the full plan without touching GHL for writes. Exported so a caller can
 // preview (dryRun) with the exact code path a real run uses - no parallel logic.
-export function planReconcile(existing, { locationId, input = {}, overwrite = false, expectBrand = null, forms = null, locale = null }) {
+export function planReconcile(existing, { locationId, input = {}, overwrite = false, expectBrand = null, forms = null, surveys = null, locale = null }) {
   const bySlug = new Map();
   for (const cv of existing) {
     const slug = slugFromFieldKey(cv.fieldKey);
@@ -132,6 +132,37 @@ export function planReconcile(existing, { locationId, input = {}, overwrite = fa
 
     if (entry.policy === "localized_form") {
       plan.push({ ...base, ...planLocalizedForm(entry, currentValue, { forms, input, locale }) });
+      continue;
+    }
+
+    if (entry.policy === "lookup_id") {
+      plan.push({
+        ...base,
+        ...planLookupId(entry, currentValue, { forms, surveys, hasKey: Boolean(current), parentIdHint }),
+      });
+      continue;
+    }
+
+    // Fill-when-blank only, and deliberately NOT gated on overwrite: a client
+    // who has set their own link domain must keep it, and an operator passing
+    // overwrite:true to fix some other key should not silently reset it.
+    if (entry.policy === "fixed") {
+      const constant = fixedValue(entry);
+      if (isBlank(constant)) {
+        plan.push({ ...base, action: "skipped-no-input", reason: "blueprint carries no value for this key" });
+      } else if (!current) {
+        plan.push({ ...base, action: "create", desired: constant, parentId: parentIdHint, reason: "key absent from account" });
+      } else if (isBlank(currentValue)) {
+        plan.push({ ...base, action: "update", desired: constant, from: currentValue, reason: "key present but empty" });
+      } else if (String(currentValue) === String(constant)) {
+        plan.push({ ...base, action: "unchanged", reason: "stored value already matches" });
+      } else {
+        plan.push({
+          ...base,
+          action: "unchanged",
+          reason: "account holds its own value - never replaced, even with overwrite:true",
+        });
+      }
       continue;
     }
 
@@ -193,6 +224,82 @@ export function planReconcile(existing, { locationId, input = {}, overwrite = fa
     .filter((x) => x.slug && !known.has(x.slug));
 
   return { plan, extras };
+}
+
+// Resolve the bare id of one form or survey of THIS account, by name.
+//
+// Every non-write outcome reports needsAttention. A trigger link built from a
+// missing id does not fail loudly -- the guest or cleaner just gets a dead
+// link -- so silence is the one thing this must never do.
+function planLookupId(entry, currentValue, { forms, surveys, hasKey, parentIdHint }) {
+  const kind = entry.lookup?.kind;
+  const wantName = entry.lookup?.name;
+  const list = kind === "survey" ? surveys : kind === "form" ? forms : null;
+
+  if (!kind || !wantName) {
+    return { action: "blocked-no-lookup", reason: "blueprint entry has no lookup kind/name", needsAttention: true };
+  }
+  if (!Array.isArray(list)) {
+    return {
+      action: "skipped-no-list",
+      reason: `${kind}s were not read for this run - cannot resolve, nothing written`,
+      needsAttention: true,
+    };
+  }
+
+  const matches = list.filter((x) => normalizeName(x.name) === normalizeName(wantName));
+  if (matches.length === 0) {
+    return {
+      action: "blocked-missing",
+      reason: `no ${kind} named "${wantName}" in this account - it did not arrive in the snapshot`,
+      needsAttention: true,
+    };
+  }
+  if (matches.length > 1) {
+    return {
+      action: "blocked-ambiguous",
+      reason: `${matches.length} ${kind}s named "${wantName}" - cannot tell which is live`,
+      needsAttention: true,
+    };
+  }
+
+  const target = matches[0];
+  const found = { lookupKind: kind, lookupName: target.name, lookupId: target.id };
+
+  if (isBlank(currentValue)) {
+    return hasKey
+      ? { ...found, action: "update", desired: target.id, from: currentValue, reason: "key present but empty" }
+      : { ...found, action: "create", desired: target.id, parentId: parentIdHint, reason: "key absent from account" };
+  }
+
+  if (String(currentValue) === String(target.id)) {
+    return { ...found, action: "unchanged", reason: `already the id of ${kind} "${target.name}"` };
+  }
+
+  // Belongs to this account, just not the one we were looking for. Could well be
+  // deliberate, so it is reported and left -- the same restraint localized_form
+  // shows when it finds a third form.
+  if (list.some((x) => String(x.id) === String(currentValue))) {
+    return {
+      ...found,
+      action: "unchanged",
+      reason: `stored id is a different ${kind} of this same account - left alone as a deliberate choice`,
+      needsAttention: true,
+    };
+  }
+
+  // Belongs to no form/survey here, so it came from somewhere else -- in
+  // practice the snapshot, carrying DEMO-HOMS ids. That is never deliberate: the
+  // link resolves into the template account. Replaced without overwrite:true,
+  // under its own action name so it is never mistaken for a routine update.
+  return {
+    ...found,
+    action: "update",
+    desired: target.id,
+    from: currentValue,
+    templateLeftover: true,
+    reason: `stored id belongs to no ${kind} of this account - template leftover, replaced`,
+  };
 }
 
 // Resolve one form URL to the client's own language.
@@ -313,15 +420,30 @@ export async function provision(pit, locationId, { input = {}, dryRun = false, o
   // reconciles everything else. A failure here degrades to "cannot resolve",
   // which the planner reports as needing attention -- it never guesses.
   let forms = null;
+  let surveys = null;
   let locale = null;
-  if (BLUEPRINT.some((e) => e.policy === "localized_form")) {
+  const needsForms = BLUEPRINT.some(
+    (e) => e.policy === "localized_form" || (e.policy === "lookup_id" && e.lookup?.kind === "form"),
+  );
+  const needsSurveys = BLUEPRINT.some((e) => e.policy === "lookup_id" && e.lookup?.kind === "survey");
+
+  if (needsForms) {
     forms = await fetchForms(pit, locationId).catch(() => null);
+  }
+  // Read separately and tolerate failure on its own, so a PIT carrying
+  // forms.readonly but not surveys.readonly still resolves every form key
+  // instead of losing the lot. Either list coming back null degrades to
+  // "cannot resolve", reported as needing attention -- never guessed.
+  if (needsSurveys) {
+    surveys = await fetchSurveys(pit, locationId).catch(() => null);
+  }
+  if (BLUEPRINT.some((e) => e.policy === "localized_form")) {
     locale = await getLocation(pit, locationId)
       .then((l) => l?.locale ?? l?.settings?.locale ?? null)
       .catch(() => null);
   }
 
-  const { plan, extras } = planReconcile(existing, { locationId, input, overwrite, expectBrand, forms, locale });
+  const { plan, extras } = planReconcile(existing, { locationId, input, overwrite, expectBrand, forms, surveys, locale });
 
   const results = [];
   let writes = 0;
